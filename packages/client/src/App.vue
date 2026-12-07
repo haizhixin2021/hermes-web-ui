@@ -2,6 +2,7 @@
 import PluginWorkspaceSidebar from "@/components/layout/PluginWorkspaceSidebar.vue";
 import { usePluginCatalog, pluginPages } from "@/composables/usePluginCatalog";
 import PluginNotifications from '@/components/plugins/PluginNotifications.vue'
+import StarInvitation from '@/components/layout/StarInvitation.vue'
 import NavigationSettingsModal from '@/components/layout/NavigationSettingsModal.vue'
 import { useNavigationStore } from '@/stores/navigation'
 import { ensureRemoteBrowserRelay, stopRemoteBrowserRelay } from '@/composables/useRemoteBrowserRelay'
@@ -470,6 +471,9 @@ useKeyboard();
           <ComputerUsePermissionPrompt
             v-if="!isLoginPage && !isInviteOnlyPage && !isDesktopPetRoute && desktopBridge()?.computerUsePermissions?.claimReminder"
           />
+          <StarInvitation
+            v-if="!isLoginPage && !isInviteOnlyPage && !isDesktopPetRoute"
+          />
           <StudioAnnouncementPrompt
             v-if="!isLoginPage && !isInviteOnlyPage && !isDesktopPetRoute && !isStandaloneChatPage"
           />
@@ -872,11 +876,10 @@ useKeyboard();
     backdrop-filter: none;
   }
 
-  :deep(.chat-input-area .context-usage-row),
   :deep(.chat-input-area .input-wrapper) {
-    background-color: var(--theme-input-bg, rgba(var(--bg-main-surface-rgb), 0.72));
-    -webkit-backdrop-filter: var(--theme-input-filter, blur(8px) saturate(110%));
-    backdrop-filter: var(--theme-input-filter, blur(8px) saturate(110%));
+    background-color: var(--theme-input-bg, rgba(var(--bg-main-surface-rgb), 0.78));
+    -webkit-backdrop-filter: var(--theme-input-filter, blur(10px) saturate(112%));
+    backdrop-filter: var(--theme-input-filter, blur(10px) saturate(112%));
   }
 
   :deep(.browser-settings-page > .settings-card) {

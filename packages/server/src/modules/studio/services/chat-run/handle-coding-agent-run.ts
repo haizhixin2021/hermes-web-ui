@@ -2,6 +2,7 @@ import { withSocketProviderAccount } from '../../public/provider-account'
 import { studioModelReasoningEffort } from '../../public/model-reasoning-effort'
 import { studioSessionAccount } from '../../contracts/runs/usage'
 import { isNativeCodingAgent, isGlobalOnlyCodingAgent } from '../../contracts/agents/native-coding-agents'
+import { builtinAgentPermissionModes, resolveEffectiveAgentPermissionMode } from '../../contracts/agents/permission-mode'
 import { codingAgentId } from './types'
 import { studioMcpCapabilities, type StudioMcpCapabilities } from '../../public/runs/mcp-capabilities'
 import { clarificationTurnInstruction } from '../clarification-runs'
@@ -32,6 +33,8 @@ export interface CodingAgentRunSocketData {
   interaction_context_id?: string
   task_plan_context_id?: string
   input: string | ContentBlock[]
+  display_input?: string | ContentBlock[] | null
+  storage_message?: string
   session_id?: string
   profile?: string
   provider?: string
@@ -50,6 +53,7 @@ export interface CodingAgentRunSocketData {
   api_mode?: any
   reasoning_effort?: string
   agent_preset?: string
+  permission_mode?: string
   push_enabled?: boolean
   instructions?: string
   session_source?: 'global_agent' | 'workflow' | 'group_chat'
@@ -110,6 +114,13 @@ async function handleCodingAgentRunImpl(
   const launchReasoningEffort = mode === 'global' ? selectedReasoningEffort : studioModelReasoningEffort({
     provider: launchProvider, model: launchModel, baseUrl: data.baseUrl || data.base_url, reasoningEffort: selectedReasoningEffort,
   })
+  const permissionMode = resolveEffectiveAgentPermissionMode({
+    requested: data.permission_mode,
+    stored: storedSession?.permission_mode,
+    source: data.session_source || data.source || 'coding_agent',
+    supportedModes: builtinAgentPermissionModes(agentId),
+    isBot: Boolean(storedSession?.bot_type),
+  })
   const groupSystemPrompt = String(data.group_system_prompt || '').trim()
   const groupRoomId = String(data.group_room_id || '').trim()
   const groupAgentId = String(data.group_agent_id || '').trim()
@@ -119,6 +130,7 @@ async function handleCodingAgentRunImpl(
   if (runId && !codingAgentRunManager.isSessionLaunchCompatible(sessionId, {
     agentId,
     mode,
+    permissionMode,
     provider: launchProvider,
     model: launchModel,
     apiMode: launchApiMode,
@@ -132,6 +144,7 @@ async function handleCodingAgentRunImpl(
     const started = await startCodingAgentRun(agentId, {
       sessionId,
       mode,
+      permissionMode,
       profile,
       provider: launchProvider,
       model: launchModel,
@@ -191,13 +204,18 @@ async function handleCodingAgentRunImpl(
     const runtimeInput = interactionContext
       ? `${plannedInput}\n\n${clarificationTurnInstruction(interactionContext)}`
       : plannedInput
-    const sent = await (Array.isArray(data.input) || taskPlanContext || interactionContext
+    const storageDisplay = data.display_input === undefined
+      ? undefined
+      : data.display_input === null
+        ? data.storage_message
+        : contentBlocksToString(data.display_input)
+    const sent = await (Array.isArray(data.input) || taskPlanContext || interactionContext || storageDisplay !== undefined
       ? sendCodingAgentRunInput(
         sessionId,
         runtimeInput,
         runPrompt,
         codingInput.images,
-        contentBlocksToString(data.input),
+        storageDisplay ?? contentBlocksToString(data.input),
       )
       : sendCodingAgentRunInput(sessionId, codingInput.text, runPrompt))
     return sent

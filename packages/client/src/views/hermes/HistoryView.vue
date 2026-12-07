@@ -3,6 +3,7 @@ import { fetchAgentAvailabilitySnapshot } from '@/api/agent-status'
 import PageSidebar from "@/components/layout/PageSidebar.vue"
 import SidebarResizeHandle from "@/components/layout/SidebarResizeHandle.vue"
 import { usePageSidebarState } from "@/composables/usePageSidebar"
+import { providePageScripts, supportsPageSession } from '@/plugins/page-host'
 import PageLoading from '@/components/common/PageLoading.vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import HeaderSidebarToggle from '@/components/layout/HeaderSidebarToggle.vue'
@@ -58,6 +59,12 @@ let historyNavigationId = 0
 // History page's own selected session (independent from chatStore)
 const historySessionId = ref<string | null>(null)
 const historySession = ref<Session | null>(null)
+providePageScripts(() => {
+  const session = historySession.value, profile = session?.profile || 'default'
+  if (route.name !== 'hermes.historySession' || pageLoading.value || !session || !supportsPageSession(session) || session.id !== routeSessionId.value
+    || profile !== (effectiveHistoryProfile.value || 'default')) return null
+  return { page: 'history', route: 'hermes.historySession', profile, sessionId: session.id }
+})
 const showOutline = ref(false)
 const historyMessageListRef = ref<InstanceType<typeof HistoryMessageList> | null>(null)
 const isBatchMode = ref(false)
@@ -255,7 +262,7 @@ async function loadHistorySession(sessionId: string, profile?: string | null) {
     if (page) {
       const base = summary || page.session
       sessionData = sessionFromSummary(base, mergeTaskPlanMessages(mapHistoryMessages(page.messages), page.taskPlans || [], sessionId))
-      sessionData.profile = summary?.profile || sessionProfile || undefined
+      sessionData.profile = base.profile || sessionProfile || undefined
       sessionData.messageCount = page.total
       sessionData.messageTotal = page.total
       sessionData.loadedMessageCount = page.messages.length

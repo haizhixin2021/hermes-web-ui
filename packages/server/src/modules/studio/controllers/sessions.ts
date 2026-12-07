@@ -2,6 +2,8 @@ import { personDisplayMessages, personDisplayPage, personDisplayMetadata, PERSON
 import { personConversationFlows, personConversationTimeline } from '../services/person/flow-conversation'
 import { isPersonSession, isPrivatePersonSession, ownsPersonSession } from '../contracts/person-session'
 import { isNativeCodingAgent } from '../contracts/agents/native-coding-agents'
+import { builtinAgentPermissionModes, isAgentPermissionMode, isDirectChatPermissionSurface } from '../contracts/agents/permission-mode'
+import { agentDescriptor, agentSupportsSessionModelSwitching, isPluginAgentId } from '../services/agents/registry'
 import { withRunUsage } from '../public/usage'
 import { withPersonTaskReturns } from '../services/person/service'
 import { businessEvents } from '../services/webhooks/business-events'
@@ -249,6 +251,8 @@ function isProviderAgentSession(session?: { source?: string | null; agent?: stri
     session?.agent === 'pi' ||
     session?.agent === 'grok' ||
     session?.agent === 'opencode' ||
+    session?.agent === 'dsh' ||
+    isPluginAgentId(session?.agent) ||
     (session?.agent === 'cursor' || (session?.agent === 'antigravity' || isNativeCodingAgent(session?.agent))) ||
     Boolean(session?.agent_session_id)
 }
@@ -1682,6 +1686,37 @@ export async function setPushEnabled(ctx: any) {
   ctx.body = { ok: true, push_enabled: rawEnabled }
 }
 
+export function setPermissionMode(ctx: any) {
+  if (ctx.state.agentRunCredential) {
+    ctx.status = 403
+    ctx.body = { error: 'An agent cannot change its approval policy' }
+    return
+  }
+  const session = localGetSession(ctx.params.id)
+  if (!session) {
+    ctx.status = 404
+    ctx.body = { error: 'Session not found' }
+    return
+  }
+  if (denySessionAccess(ctx, session)) return
+  if (!isDirectChatPermissionSurface(session.source) || session.bot_type || isPrivatePersonSession(session.id)) {
+    ctx.status = 400
+    ctx.body = { error: 'Permission mode can only be changed for direct chats' }
+    return
+  }
+  const mode = ctx.request.body?.permission_mode
+  const agent = session.agent || (session.source === 'builtin_agent' ? 'ekko-agent' : 'hermes')
+  const supported = isPluginAgentId(agent) ? agentDescriptor(agent)?.permissionModes : builtinAgentPermissionModes(agent)
+  if (!isAgentPermissionMode(mode) || !supported?.includes(mode)) {
+    ctx.status = 400
+    ctx.body = { error: 'Unsupported permission mode for this Agent' }
+    return
+  }
+  localUpdateSession(session.id, { permission_mode: mode })
+  getChatRunServer()?.emitSessionSettingsUpdated(session.id, { permission_mode: mode })
+  ctx.body = { ok: true, permission_mode: mode }
+}
+
 export async function setWorkspace(ctx: any) {
   const { workspace } = ctx.request.body as { workspace?: string }
   if (workspace !== undefined && workspace !== null && typeof workspace !== 'string') {
@@ -1745,9 +1780,33 @@ function normalizeSessionApiMode(value: unknown): SessionProviderApiMode | undef
     : undefined
 }
 
+function isGlobalCodingAgentSession(session?: { source?: string | null; agent?: string | null; agent_session_id?: string | null; agent_mode?: string | null; provider?: string | null } | null): boolean {
+  if (!isProviderAgentSession(session)) return false
+  if (session?.agent_mode === 'global') return true
+  if (!session?.agent_mode && session?.provider === 'global') return true
+  return false
+}
+
 export async function setModel(ctx: any) {
-  const { model, provider, apiMode, api_mode } = ctx.request.body as { model?: string; provider?: string; apiMode?: SessionProviderApiMode; api_mode?: SessionProviderApiMode }
-  if (!model || typeof model !== 'string') {
+  const { model, provider, apiMode, api_mode, reasoningEffort, reasoning_effort } = ctx.request.body as { model?: string; provider?: string; apiMode?: SessionProviderApiMode; api_mode?: SessionProviderApiMode; reasoningEffort?: string; reasoning_effort?: string }
+  const { updateSession, getSession, createSession } = await import('../public/sessions')
+  const id = ctx.params.id
+  const existing = getSession(id)
+  if (denySessionAccess(ctx, existing)) return
+  const providerAgentSession = isProviderAgentSession(existing)
+  const isGlobalCodingAgent = isGlobalCodingAgentSession(existing)
+  if (isGlobalCodingAgent) {
+    if (!agentSupportsSessionModelSwitching(existing?.agent)) {
+      ctx.status = 400
+      ctx.body = { error: 'This Agent does not support switching models mid-session' }
+      return
+    }
+    if (typeof model !== 'string') {
+      ctx.status = 400
+      ctx.body = { error: 'model must be a string' }
+      return
+    }
+  } else if (!model || typeof model !== 'string') {
     ctx.status = 400
     ctx.body = { error: 'model is required' }
     return
@@ -1757,15 +1816,20 @@ export async function setModel(ctx: any) {
     ctx.body = { error: 'provider must be a string' }
     return
   }
-  const { updateSession, getSession, createSession } = await import('../public/sessions')
-  const id = ctx.params.id
-  const existing = getSession(id)
-  if (denySessionAccess(ctx, existing)) return
+  const rawEffort = reasoningEffort ?? reasoning_effort
+  if (rawEffort !== undefined) {
+    if (typeof rawEffort !== 'string' || !SESSION_REASONING_EFFORTS.has(rawEffort.trim())) {
+      ctx.status = 400
+      ctx.body = { error: 'Invalid reasoningEffort' }
+      return
+    }
+  }
   const profile = existing?.profile || requestedProfile(ctx) || 'default'
-  const cleanModel = model.trim()
-  const cleanProvider = (provider || '').trim()
-  const cleanApiMode = normalizeSessionApiMode(apiMode ?? api_mode)
-  const providerAgentSession = isProviderAgentSession(existing)
+  const cleanModel = (model as string).trim()
+  const cleanProvider = isGlobalCodingAgent
+    ? (existing?.provider === 'global' ? 'global' : '')
+    : (typeof provider === 'string' ? provider : '').trim()
+  const cleanApiMode = isGlobalCodingAgent ? '' : normalizeSessionApiMode(apiMode ?? api_mode)
   const workspace = !providerAgentSession
     ? await ensureHermesRunWorkspace(profile, existing?.workspace)
     : undefined
@@ -1774,12 +1838,20 @@ export async function setModel(ctx: any) {
   }
   const updates: Record<string, string> = { model: cleanModel, provider: cleanProvider }
   // A model-only share grant must never overwrite a concurrent reasoning update.
-  if (!ctx.state?.sessionShare) updates.reasoning_effort = ''
-  if (cleanApiMode) updates.api_mode = cleanApiMode
-  else if (providerAgentSession && existing && existing.provider !== cleanProvider) updates.api_mode = ''
+  if (!ctx.state?.sessionShare) {
+    updates.reasoning_effort = typeof rawEffort === 'string' ? rawEffort.trim() : ''
+  }
+  if (isGlobalCodingAgent) {
+    updates.api_mode = ''
+  } else if (cleanApiMode) {
+    updates.api_mode = cleanApiMode
+  } else if (providerAgentSession && existing && existing.provider !== cleanProvider) {
+    updates.api_mode = ''
+  }
   if (!providerAgentSession && existing && !existing.workspace && workspace) updates.workspace = workspace
   if (
     providerAgentSession &&
+    !isGlobalCodingAgent &&
     existing &&
     (existing.model !== cleanModel || existing.provider !== cleanProvider || (cleanApiMode && existing.api_mode !== cleanApiMode))
   ) {
@@ -1787,6 +1859,7 @@ export async function setModel(ctx: any) {
   }
   if (ctx.state?.sessionShare) authorizeSessionShare(ctx.state.sessionShare, 'switchModel', id)
   updateSession(id, updates as any)
+  if (isGlobalCodingAgent && existing?.agent === 'grok') invalidateCodingAgentSessionRuntime(id)
   getChatRunServer()?.emitSessionSettingsUpdated(id, {
     model: cleanModel,
     provider: cleanProvider,
@@ -1808,6 +1881,11 @@ export async function setReasoningEffort(ctx: any) {
     return
   }
   if (denySessionAccess(ctx, existing)) return
+  if (isGlobalCodingAgentSession(existing) && !agentSupportsSessionModelSwitching(existing.agent)) {
+    ctx.status = 400
+    ctx.body = { error: 'This Agent does not support switching models mid-session' }
+    return
+  }
 
   const body = (ctx.request.body || {}) as { reasoningEffort?: unknown; reasoning_effort?: unknown; model?: unknown }
   const rawEffort = body.reasoningEffort ?? body.reasoning_effort
@@ -2300,6 +2378,7 @@ export async function getConversationMessagesPaginated(ctx: any) {
       model: session.model,
       agent: (session as any).agent,
       agent_mode: (session as any).agent_mode,
+      permission_mode: (session as any).permission_mode || '',
       coding_agent_id: (session as any).coding_agent_id,
       bot_type: (session as any).bot_type,
       workspace: (session as any).workspace || null,

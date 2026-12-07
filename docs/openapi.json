@@ -3,7 +3,7 @@
   "info": {
     "title": "Ekko Studio API",
     "description": "Ekko Studio API — chat sessions, scheduled jobs, platform channels, model management, skills, memory, logs, file browser, group chat, and terminal.",
-    "version": "0.8.33"
+    "version": "0.8.39"
   },
   "servers": [
     {
@@ -23013,6 +23013,53 @@
         }
       }
     },
+    "/api/studio/plugins/page-scripts": {
+      "get": {
+        "tags": [
+          "Studio Plugins"
+        ],
+        "operationId": "listPluginPageScripts",
+        "summary": "List enabled installed scripts for the current chat or history detail",
+        "parameters": [
+          {
+            "name": "profile",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Execution context only; installations and enablement are global. Managed run credentials remain bound to their run Profile."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "chat",
+                "history"
+              ]
+            }
+          }
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON result"
+          },
+          "403": {
+            "description": "User, Profile or capability denied"
+          },
+          "409": {
+            "description": "Plugin unavailable, dependency failure or stale revision"
+          }
+        }
+      }
+    },
     "/api/studio/plugins/{id}": {
       "patch": {
         "tags": [
@@ -23526,6 +23573,75 @@
           },
           "409": {
             "description": "Plugin unavailable, dependency failure or stale revision"
+          }
+        }
+      }
+    },
+    "/api/studio/plugins/{id}/page-bundle": {
+      "post": {
+        "tags": [
+          "Studio Plugins"
+        ],
+        "operationId": "readPluginPageBundle",
+        "summary": "Read the installed page module for the current package instance",
+        "parameters": [
+          {
+            "name": "profile",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Execution context only; installations and enablement are global. Managed run credentials remain bound to their run Profile."
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON result"
+          },
+          "403": {
+            "description": "User, Profile or capability denied"
+          },
+          "409": {
+            "description": "Plugin unavailable, dependency failure or stale revision"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "instance": {
+                    "type": "string"
+                  },
+                  "page": {
+                    "type": "string",
+                    "enum": [
+                      "chat",
+                      "history"
+                    ]
+                  }
+                },
+                "required": [
+                  "instance",
+                  "page"
+                ]
+              }
+            }
           }
         }
       }
@@ -25794,6 +25910,12 @@
                   },
                   "provider": {
                     "type": "string"
+                  },
+                  "reasoning_effort": {
+                    "type": "string"
+                  },
+                  "reasoningEffort": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -25804,6 +25926,70 @@
           }
         },
         "x-session-share-permission": "switchModel"
+      }
+    },
+    "/api/studio/sessions/{id}/permission-mode": {
+      "post": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Change the permission mode for future turns in a direct chat",
+        "description": "An interactive Studio user may change the mode on a direct chat in their Profile. A running turn keeps the permission mode it started with.",
+        "operationId": "setPermissionMode",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Unsupported mode or session type"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Interactive login and access to the Profile are required"
+          },
+          "404": {
+            "description": "Session not found"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "permission_mode"
+                ],
+                "properties": {
+                  "permission_mode": {
+                    "type": "string",
+                    "enum": [
+                      "full_access",
+                      "ask"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/studio/sessions/{id}/pin": {

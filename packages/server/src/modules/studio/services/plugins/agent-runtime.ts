@@ -1,5 +1,6 @@
 import { mkdir } from 'node:fs/promises'
-import type { AgentAccountInfo, AgentQuotaInfo, AgentDefinition, AgentEvent, AgentManagementContext, AgentMode, AgentRunContext, AgentRunInput, AgentRunResult, AgentScopedModel, AgentSession, PluginIdentity } from '../../contracts/plugins'
+import type { AgentAccountInfo, AgentQuotaInfo, AgentDefinition, AgentEvent, AgentManagementContext, AgentMode, AgentPermissionMode, AgentRunContext, AgentRunInput, AgentRunResult, AgentScopedModel, AgentSession, PluginIdentity } from '../../contracts/plugins'
+import { DEFAULT_AGENT_PERMISSION_MODE, isAgentPermissionMode, normalizeAgentPermissionMode } from '../../contracts/agents/permission-mode'
 import { AgentTelemetryCache } from '../../public/agent-telemetry-cache'
 import { PluginEffects } from './effects'
 import { PluginError } from './errors'
@@ -7,6 +8,15 @@ import { validatePluginLink } from './manifest-details'
 import { identifier, json } from './schema'
 import { agentStatus, agentSettings, agentUpdate, agentUpgrade, agentModels, agentCheckpoint, agentResult, agentEvent, agentAccount, agentQuota, agentLoginSession } from './agent-contracts'
 import type { PluginRuntime } from './runtime'
+
+const LOGIN_SESSION_IDLE_MS = 10 * 60_000
+interface PluginLoginFlow {
+  userId: number
+  profile: string
+  sessionId?: string
+  waiting: boolean
+  expires: number
+}
 
 export function pluginAgentId(plugin: string, agent: string): `plugin:${string}/${string}` { return `plugin:${identifier(plugin)}/${identifier(agent)}` }
 export function isPluginAgentId(value: unknown): value is `plugin:${string}/${string}` {
@@ -36,10 +46,12 @@ export function validateAgent(definition: AgentDefinition): void {
   if (modes.scoped && (!Array.isArray(modes.scoped.protocols) || !modes.scoped.protocols.length || modes.scoped.protocols.some(value => !['chat_completions', 'codex_responses', 'anthropic_messages'].includes(value)))) throw new PluginError('Scoped Agent requires supported protocols')
   const features = definition.features
   if (!features || !Array.isArray(features.surfaces) || !features.surfaces.length || features.surfaces.some(value => !['chat', 'group-chat', 'workflow', 'api'].includes(value)) || typeof features.streaming !== 'boolean' || typeof features.resume !== 'boolean') throw new PluginError('Invalid Agent features')
+  if (features.permissionModes !== undefined && (!Array.isArray(features.permissionModes) || !features.permissionModes.length || features.permissionModes.some(value => !isAgentPermissionMode(value)))) throw new PluginError('Invalid Agent permissionModes')
+  if (features.modelSwitching !== undefined && typeof features.modelSwitching !== 'boolean') throw new PluginError('Invalid Agent modelSwitching')
   if ('images' in features || 'files' in features || 'supportsImages' in features || 'supportsFiles' in features) throw new PluginError('Images and files are required Agent inputs, not optional capabilities')
 }
 
-type Entry = { effects: PluginEffects; engine: Promise<AgentSession>; busy: boolean }
+type Entry = { effects: PluginEffects; engine: Promise<AgentSession>; permissionMode: AgentPermissionMode; busy: boolean }
 let activitySequence = 0
 async function closeEffects(effects: PluginEffects): Promise<void> {
   const closing = effects.close()
@@ -52,6 +64,7 @@ export class PluginAgentRuntime {
   private readonly installGuideUrl?: string
   private sessions = new Map<string, Entry>()
   private readonly telemetryCache = new AgentTelemetryCache<Awaited<ReturnType<PluginAgentRuntime['readTelemetry']>>>()
+  private loginFlow?: PluginLoginFlow
   private updating = false
   private activity = ++activitySequence
   isBusyForUpdate() { return this.updating || [...this.sessions.values()].some(entry => entry.busy) }
@@ -70,7 +83,10 @@ export class PluginAgentRuntime {
     return { id: this.id, pluginId: this.owner.record.manifest.id, name: d.name, vendor: d.vendor, description: d.description || '',
       icon: d.icon || this.owner.record.manifest.icon || '', origin: 'plugin' as const,
       ...(this.installGuideUrl ? { installGuideUrl: this.installGuideUrl } : {}),
-      modes: Object.keys(d.modes) as AgentMode[], surfaces: d.features.surfaces,
+      modes: Object.keys(d.modes) as AgentMode[],
+      permissionModes: (d.features.permissionModes ? [...new Set(d.features.permissionModes)] : ['full_access', 'ask']) as AgentPermissionMode[],
+      modelSwitching: d.features.modelSwitching !== false,
+      surfaces: d.features.surfaces,
       actions: {
         settings: !!d.management.settings,
         checkUpdate: !!d.management.checkUpdate,
@@ -222,59 +238,88 @@ export class PluginAgentRuntime {
 
     return { id: this.id, account, quota }
   }
-  private loginResult(raw: unknown) {
+  private loginResult(raw: unknown, flow: PluginLoginFlow) {
     const session = agentLoginSession(raw)
+    flow.sessionId = session.id
+    flow.waiting = session.state === 'waiting'
     if (session.state === 'done') this.telemetryCache.invalidate()
     return session
   }
+  private requireLoginOwner(identity: PluginIdentity, sessionId: string) {
+    const flow = this.loginFlow
+    if (!flow || flow.sessionId !== sessionId || flow.userId !== identity.userId || flow.profile !== identity.profile || flow.expires <= Date.now()) {
+      throw new PluginError('Login session not found', 'AGENT_LOGIN_NOT_FOUND', 404)
+    }
+    flow.expires = Date.now() + LOGIN_SESSION_IDLE_MS
+    return flow
+  }
   async startLogin(identity: PluginIdentity) {
-    return this.manage(identity, undefined, async ctx => {
-      if (!this.definition.management.login) throw new PluginError('Agent interactive login is unsupported', 'AGENT_UNSUPPORTED', 400)
-      return this.loginResult(await this.definition.management.login.start(ctx))
-    })
+    const login = this.definition.management.login
+    if (!login) throw new PluginError('Agent interactive login is unsupported', 'AGENT_UNSUPPORTED', 400)
+    const active = this.loginFlow
+    if (active?.waiting && active.expires > Date.now() && (!active.sessionId || active.userId !== identity.userId || active.profile !== identity.profile)) {
+      throw new PluginError('Another sign-in is in progress. Try again when it finishes.', 'AGENT_LOGIN_BUSY', 409)
+    }
+    const flow: PluginLoginFlow = { userId: identity.userId, profile: identity.profile, waiting: true, expires: Date.now() + LOGIN_SESSION_IDLE_MS }
+    this.loginFlow = flow
+    try {
+      return await this.manage(identity, undefined, async ctx => this.loginResult(await login.start(ctx), flow))
+    } catch (error) {
+      if (this.loginFlow === flow) this.loginFlow = undefined
+      throw error
+    }
   }
   async pollLogin(identity: PluginIdentity, sessionId: string) {
+    const flow = this.requireLoginOwner(identity, sessionId)
     return this.manage(identity, undefined, async ctx => {
       if (!this.definition.management.login) throw new PluginError('Agent interactive login is unsupported', 'AGENT_UNSUPPORTED', 400)
-      return this.loginResult(await this.definition.management.login.poll(sessionId, ctx))
+      return this.loginResult(await this.definition.management.login.poll(sessionId, ctx), flow)
     })
   }
   async submitLoginInput(identity: PluginIdentity, sessionId: string, value: string) {
+    const flow = this.requireLoginOwner(identity, sessionId)
     return this.manage(identity, undefined, async ctx => {
       const submit = this.definition.management.login?.submitInput
       if (!submit) throw new PluginError('Agent login does not accept manual input', 'AGENT_UNSUPPORTED', 400)
-      return this.loginResult(await submit(sessionId, value, ctx))
+      return this.loginResult(await submit(sessionId, value, ctx), flow)
     })
   }
   async cancelLogin(identity: PluginIdentity, sessionId: string) {
+    const flow = this.requireLoginOwner(identity, sessionId)
     return this.manage(identity, undefined, async ctx => {
       const cancel = this.definition.management.login?.cancel
       if (cancel) await cancel(sessionId, ctx)
+      if (this.loginFlow === flow) this.loginFlow = undefined
       return { canceled: true }
     })
   }
   async execute(input: {
-    identity: PluginIdentity & { sessionId: string; runId: string }; mode: AgentMode; paths: { runtimeDir: string; workspaceDir: string }
+    identity: PluginIdentity & { sessionId: string; runId: string }; mode: AgentMode; permissionMode?: AgentPermissionMode; paths: { runtimeDir: string; workspaceDir: string }
     request: AgentRunInput; model: AgentScopedModel | { model?: string; reasoningEffort?: string }
     signal: AbortSignal; deadlineAt: number; attachments: AgentRunContext['attachments']; emit(event: AgentEvent): Promise<void>
     mcpServers?: AgentRunContext['mcpServers']; interactions?: AgentRunContext['interactions']
   }): Promise<AgentRunResult> {
     if (this.updating) throw new PluginError('Agent is upgrading', 'AGENT_BUSY', 409)
     if (!this.definition.modes[input.mode]) throw new PluginError('Agent mode is unavailable')
+    const permissionMode = normalizeAgentPermissionMode(input.permissionMode, DEFAULT_AGENT_PERMISSION_MODE)
     const identity = { ...input.identity, agentId: this.id }
     const key = JSON.stringify([identity.userId, identity.profile, identity.sessionId, input.mode])
     let entry = this.sessions.get(key)
+    if (entry?.busy) throw new PluginError('Agent session is already running', 'AGENT_BUSY', 409)
     const store = this.owner.runContext(identity, input.signal).state.plugin.namespace('agent-runtime', this.definition.id, String(identity.userId), identity.profile, identity.sessionId, input.mode)
-    if (!entry) {
+    if (entry?.permissionMode !== permissionMode) {
+      const previous = entry
       const effects = new PluginEffects()
-      entry = { effects, engine: Promise.resolve(null as unknown as AgentSession), busy: false }
+      entry = { effects, engine: Promise.resolve(null as unknown as AgentSession), permissionMode, busy: false }
       this.sessions.set(key, entry)
       entry.engine = this.owner.withIdentity(identity, effects.controller.signal, async () => {
+        if (previous) await closeEffects(previous.effects)
+        effects.assertActive()
         await mkdir(input.paths.runtimeDir, { recursive: true, mode: 0o700 })
         const resumeState = this.definition.features.resume ? await store.get('checkpoint') : undefined
         let engine: AgentSession | undefined
         await effects.acquire(async () => {
-          engine = await this.definition.runtime.createSession({ identity: Object.freeze(identity), mode: input.mode, paths: Object.freeze(input.paths),
+          engine = await this.definition.runtime.createSession({ identity: Object.freeze(identity), mode: input.mode, permissionMode, paths: Object.freeze(input.paths),
             resumeState: resumeState as unknown as import('../../contracts/plugins').AgentCheckpoint | undefined,
             signal: effects.controller.signal, log: this.owner.context().log, lifecycle: { add: dispose => effects.add(dispose), acquire: acquire => effects.acquire(acquire) } })
           if (typeof engine?.run !== 'function' || typeof engine.dispose !== 'function' || this.definition.features.resume && typeof engine.checkpoint !== 'function') throw new PluginError('Invalid Agent session implementation')
@@ -283,7 +328,6 @@ export class PluginAgentRuntime {
         return engine!
       })
     }
-    if (entry.busy) throw new PluginError('Agent session is already running', 'AGENT_BUSY', 409)
     entry.busy = true
     this.activity = ++activitySequence
     const current = entry
@@ -294,7 +338,7 @@ export class PluginAgentRuntime {
         signal.throwIfAborted()
         const base = this.owner.runContext(identity, signal)
         const context = { ...base, identity: Object.freeze(identity), paths: Object.freeze(input.paths),
-          mode: input.mode, model: Object.freeze(input.model), signal, deadlineAt: input.deadlineAt,
+          mode: input.mode, permissionMode, model: Object.freeze(input.model), signal, deadlineAt: input.deadlineAt,
           state: { ...base.state, agentSession: base.state.plugin.namespace('agent-runtime', this.definition.id, String(identity.userId), identity.profile, identity.sessionId, input.mode) },
           log: this.owner.context().log, lifecycle: { add: (dispose: () => void | Promise<void>) => runEffects.add(dispose), acquire: acquire => runEffects.acquire(acquire) },
           attachments: {
@@ -302,7 +346,13 @@ export class PluginAgentRuntime {
             read: async (assetId: string) => { signal.throwIfAborted(); await this.owner.ports.authorize(identity); return input.attachments.read(assetId) },
           }, mcpServers: Object.freeze(input.mcpServers || {}),
           interactions: {
-            approve: async request => { signal.throwIfAborted(); await this.owner.ports.authorize(identity); if (!input.interactions) throw new PluginError('Agent interactions are unavailable'); return input.interactions.approve(request) },
+            approve: async request => {
+              signal.throwIfAborted()
+              await this.owner.ports.authorize(identity)
+              if (permissionMode === 'full_access') return { outcome: 'approved' as const }
+              if (!input.interactions) throw new PluginError('Agent interactions are unavailable')
+              return input.interactions.approve(request)
+            },
             clarify: async request => { signal.throwIfAborted(); await this.owner.ports.authorize(identity); if (!input.interactions) throw new PluginError('Agent interactions are unavailable'); return input.interactions.clarify(request) },
           }, output: { emit: async (event: AgentEvent) => { signal.throwIfAborted(); await this.owner.ports.authorize(identity); await input.emit(agentEvent(event)) } },
         } as AgentRunContext
@@ -316,7 +366,7 @@ export class PluginAgentRuntime {
         return result
       })
     } catch (error) {
-      this.sessions.delete(key)
+      if (this.sessions.get(key) === current) this.sessions.delete(key)
       await closeEffects(current.effects)
       throw error
     } finally { current.busy = false; this.activity = ++activitySequence; await closeEffects(runEffects) }
