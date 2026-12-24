@@ -8,6 +8,10 @@ import YAML from 'js-yaml'
 
 const fixture = vi.hoisted(() => ({ home: '', enabled: true }))
 vi.mock('../../packages/server/src/modules/studio/public/config', () => ({ config: { get appHome() { return fixture.home }, port: 18648 } }))
+vi.mock('../../packages/server/src/modules/studio/public/profile-config', async importOriginal => ({
+  ...await importOriginal<typeof import('../../packages/server/src/modules/studio/public/profile-config')>(),
+  PROVIDER_ENV_MAP: { deepseek: { api_key_env: 'DEEPSEEK_API_KEY', base_url_env: 'DEEPSEEK_BASE_URL' } },
+}))
 vi.mock('../../packages/server/src/modules/studio/repositories/users-store', () => ({
   findUserById: (id: number | string) => fixture.enabled ? { id: Number(id), status: 'active' } : null,
   getDefaultProfileForUser: () => 'default',
@@ -23,11 +27,15 @@ import { readConfigYamlForProfile, updateConfigYamlForProfile, readAppConfig, wr
 import { configureAuthorizedProviderRuntime } from '../../packages/server/src/modules/studio/public/authorized-provider-runtime'
 import { resolveEkkoProviderRuntimeConfig } from '../../packages/server/src/modules/ekko/services/provider-runtime'
 import { saveModelTarget, savedModelTargets } from '../../packages/server/src/modules/studio/public/model-target-store'
+import { apiRelayUsageEndpoint, getApiRelayUsage } from '../../packages/server/src/modules/hermes/services/providers/api-relay-usage'
 import { getProviderEditorDetail, updateProviderEditorDetail } from '../../packages/server/src/modules/hermes/services/providers/provider-editor'
 import { resolveBridgeRunModelConfig } from '../../packages/server/src/modules/studio/services/chat-run/model-config'
 import { legacyProviderCredentials } from '../../packages/server/src/modules/studio/middleware/legacy-provider-credentials'
 import { LEGACY_PROVIDER_CREDENTIAL } from '../../packages/server/src/modules/studio/contracts/legacy-provider-credential'
 import { AgentBridgeClient } from '../../packages/server/src/modules/hermes/services/bridge/client'
+import { createProfileWithoutHermes } from '../../packages/server/src/modules/hermes/services/profiles/lifecycle'
+import { getProfileDir, listProfileNamesFromDisk } from '../../packages/server/src/modules/hermes/services/profiles/profile'
+import { providerAccountMiddleware } from '../../packages/server/src/modules/studio/middleware/provider-account'
 
 let source: string
 beforeEach(async () => {
@@ -46,10 +54,11 @@ beforeEach(async () => {
     await writeFile(join(dir, '.env'), 'DEEPSEEK_API_KEY=legacy-key\nRELAY_KEY=relay-key\nTOOL_SECRET=keep-tool-secret\n')
     await writeFile(join(dir, 'auth.json'), JSON.stringify({ providers: { 'openai-codex': { tokens: { access_token: 'private-token' } } }, unrelated: 'kept' }))
   }
-  configureProviderSources({ profileDir: profile => join(source, profile), profiles: userId => userId === 1 ? ['work', 'default'] : ['default'], environmentKeys: ['DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL'], environmentMap: { deepseek: { api_key_env: 'DEEPSEEK_API_KEY', base_url_env: 'DEEPSEEK_BASE_URL' } } })
+  configureProviderSources({ profileDir: profile => join(source, profile), profiles: userId => ({ names: userId === 1 ? ['work', 'default'] : ['default'] }), environmentKeys: ['DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL'], environmentMap: { deepseek: { api_key_env: 'DEEPSEEK_API_KEY', base_url_env: 'DEEPSEEK_BASE_URL' } } })
   configureProviderProjection(async () => [{ provider: 'deepseek', models: ['family/model'] }])
 })
 afterEach(async () => {
+  vi.unstubAllGlobals()
   vi.unstubAllEnvs()
   await rm(fixture.home, { recursive: true, force: true })
 })
@@ -137,6 +146,40 @@ it('allocates persistent collision-safe routes and strips only the outer namespa
     expect(logicalModelSelection('default', 'ekkostudio', `${other}/model`)).toEqual({ provider: 'deepseek', model: 'model' })
     expect(splitModelRoute(qualifyModelRoute('custom:a/b%2F', 'vendor/model'))).toEqual({ namespace: 'custom:a/b%2F', model: 'vendor/model' })
   })
+})
+
+it('uses the account APIKey endpoint for inference and usage after projecting the local gateway', async () => {
+  const path = join(source, 'default/config.yaml')
+  await writeFile(path, YAML.dump({ providers: {
+    'fun-codex': { base_url: 'https://api.apikey.fan/v1', api_key: 'shared-fixture' },
+    'fun-claude': { base_url: 'https://ai.api.tm', api_key: 'shared-fixture' },
+  } }))
+  // The work profile has a DeepSeek key. Never pair it with this profile's URL.
+  await writeFile(join(source, 'default/.env'), 'DEEPSEEK_BASE_URL=https://api.apikey.fan/v1\n')
+  const http = vi.fn(async () => Response.json({ remaining: 2 }))
+  vi.stubGlobal('fetch', http)
+  await withProviderAccount(1, async () => {
+    await synchronizeHermesProvider('default')
+    const projected = YAML.load(await readFile(path, 'utf8')) as any
+    expect(Object.keys(projected.providers)).toEqual(['ekkostudio'])
+    const runtime = await resolveEkkoProviderRuntimeConfig({ profile: 'default', provider: 'fun-codex' })
+    expect(runtime.baseUrl).toBe('https://ai.api.tm/v1')
+    expect(await readFile(join(providerAccountHome(), '.env'), 'utf8')).toContain('DEEPSEEK_BASE_URL=https://ai.api.tm/v1')
+    const result = await getApiRelayUsage(['default', 'work'])
+    expect(result.accounts).toHaveLength(1)
+    expect(result.accounts[0].status).toBe('ready')
+    expect(JSON.stringify(result)).not.toContain('shared-fixture')
+    expect(http).toHaveBeenCalledOnce()
+    expect(http).toHaveBeenCalledWith('https://ai.api.tm/v1/usage', expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: 'Bearer shared-fixture' }), redirect: 'error',
+    }))
+  })
+})
+
+it('keeps APIKey usage requests limited to trusted HTTPS hosts', () => {
+  expect(apiRelayUsageEndpoint('https://api.apikey.fan/v1/?test=1')).toBe('https://ai.api.tm/v1/usage')
+  for (const url of ['https://other.api.tm', 'https://ai.api.tm.invalid', 'https://ai.api.tm:8443',
+    'http://ai.api.tm', 'https://user@ai.api.tm']) expect(apiRelayUsageEndpoint(url)).toBeNull()
 })
 
 it('retains legacy custom-prefixed Provider selections when an import uses the builtin identity', async () => {
@@ -273,6 +316,50 @@ it('projects only a gateway into Hermes while preserving unrelated configuration
   })
 })
 
+it('merges the gateway provider into the existing ekkostudio block so user-set sampling survives projection', async () => {
+  const configPath = join(source, 'default/config.yaml')
+  const config = YAML.load(await readFile(configPath, 'utf8')) as any
+  config.providers = {
+    ekkostudio: {
+      name: 'stale', base_url: 'https://stale.invalid/v1', api_key: 'stale-key', api_mode: 'chat_completions',
+      models: ['stale/model'], extra_headers: { 'X-Stale': '1' },
+      extra_body: { temperature: 0.1 }, seat_label: 'grid-09',
+    },
+    legacy: { name: 'legacy', base_url: 'https://legacy.invalid/v1', api_key: 'legacy-key' },
+  }
+  await writeFile(configPath, YAML.dump(config))
+  await withProviderAccount(1, async () => {
+    await importAccountProviders()
+    await synchronizeHermesProvider('default')
+    const projected = YAML.load(await readFile(configPath, 'utf8')) as any
+    expect(projected.providers.ekkostudio.extra_body).toEqual({ temperature: 0.1 })
+    expect(projected.providers.ekkostudio.seat_label).toBe('grid-09')
+    expect(projected.providers.ekkostudio).toMatchObject({
+      name: 'ekkostudio',
+      base_url: 'http://127.0.0.1:18648/api/ekko-studio/models/v1',
+      api_mode: 'codex_responses',
+      models: ['deepseek/family/model'],
+    })
+    expect(projected.providers.ekkostudio.extra_headers).toEqual({ 'User-Agent': 'hermes-agent', 'x-studio-profile': 'default' })
+    expect(projected.providers.ekkostudio.api_key).toMatch(/^studio_model_/)
+    // The projection still owns the provider map: a migrated non-gateway provider must not survive.
+    expect(projected.providers.legacy).toBeUndefined()
+  })
+  // A profile that never defined the block still receives every managed key.
+  await withProviderAccount(1, async () => {
+    await synchronizeHermesProvider('work')
+    const projected = YAML.load(await readFile(join(source, 'work/config.yaml'), 'utf8')) as any
+    expect(projected.providers.ekkostudio).toMatchObject({
+      name: 'ekkostudio',
+      base_url: 'http://127.0.0.1:18648/api/ekko-studio/models/v1',
+      api_mode: 'codex_responses',
+      models: ['deepseek/family/model'],
+      extra_headers: { 'User-Agent': 'hermes-agent', 'x-studio-profile': 'work' },
+    })
+    expect(projected.providers.ekkostudio.extra_body).toBeUndefined()
+  })
+})
+
 it('issues user-bound automatic credentials and pins bridge credentials independently of the physical Profile', async () => {
   const one = await withProviderAccount(1, async () => { await importAccountProviders(); return internalModelCredential('default') })
   const two = await withProviderAccount(2, async () => { await importAccountProviders(); await synchronizeHermesProvider('default'); return internalModelCredential('default') })
@@ -349,12 +436,42 @@ it('uses the same authenticated session for Bridge chat, context estimate and mo
   }
 })
 
-it('does not change a source Profile or persist a poisoned snapshot when import validation fails', async () => {
-  const path = join(source, 'default/config.yaml')
-  await writeFile(path, 'model: [broken')
+it('keeps authenticated requests on default working after creating a Profile without Hermes', async () => {
+  vi.stubEnv('HERMES_HOME', join(source, 'default'))
+  configureProviderSources({ profileDir: getProfileDir, profiles: () => ({ names: listProfileNamesFromDisk() }), environmentKeys: [] })
+  await withProviderAccount(1, importAccountProviders)
+  const created = await createProfileWithoutHermes('hhhh')
+  const path = join(created.path, 'config.yaml')
+  const initial = await readFile(path, 'utf8')
+  const next = vi.fn(async () => {})
+  await providerAccountMiddleware({ state: { user: { id: 1 }, profile: { name: 'default' } }, method: 'GET' } as any, next)
+  expect(next).toHaveBeenCalledOnce()
+  expect(YAML.load(initial)).toEqual({})
+  expect(YAML.load(await readFile(path, 'utf8'))).toMatchObject({
+    providers: { ekkostudio: { extra_headers: { 'x-studio-profile': 'hhhh' } } },
+  })
+})
+
+it('imports and projects existing comment-only Profile configs without losing the original backup', async () => {
+  const path = join(source, 'work/config.yaml')
+  const original = '# Hermes Agent Configuration\r\n\r\n  # No settings yet\r\n'
+  await writeFile(path, original)
   await withProviderAccount(1, async () => {
-    await expect(importAccountProviders()).rejects.toThrow()
-    expect(await readFile(path, 'utf8')).toBe('model: [broken')
+    await importAccountProviders()
+    const backup = join(providerProfileDir('work'), 'source-backup.json')
+    expect(JSON.parse(await readFile(backup, 'utf8')).config).toBe(original)
+    await synchronizeHermesProvider('work')
+    expect(YAML.load(await readFile(path, 'utf8'))).toMatchObject({ model: { provider: 'ekkostudio' } })
+    expect((await readConfigYamlForProfile('default')).model.default).toBe('family/model')
+  })
+})
+
+it.each(['model: [broken', 'null', 'false', '[]'])('rejects invalid Profile configuration %j without persisting a poisoned snapshot', async invalid => {
+  const path = join(source, 'default/config.yaml')
+  await writeFile(path, invalid)
+  await withProviderAccount(1, async () => {
+    await expect(importAccountProviders()).rejects.toThrow('Invalid Profile configuration')
+    expect(await readFile(path, 'utf8')).toBe(invalid)
     await writeFile(path, 'model: {provider: deepseek, default: repaired}\n')
     await importAccountProviders()
     expect(await readFile(join(providerProfileDir('default'), 'config.yaml'), 'utf8')).toContain('repaired')

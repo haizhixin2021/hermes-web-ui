@@ -100,6 +100,8 @@ export interface Attachment {
 export interface Message {
   personTaskReturn?: import('@/api/person').PersonTaskReturn
   storedMessageId?: number
+  /** Keep mounted content (e.g. a playing video) when a live ID becomes a stored ID. */
+  renderKey?: string
   taskPlan?: TaskPlanSnapshot
   id: string
   role: 'user' | 'assistant' | 'system' | 'tool' | 'command'
@@ -122,6 +124,8 @@ export interface Message {
   // 不含 <think> 包裹标签；内容自身可以为多段纯文本。
   reasoning?: string
   queued?: boolean
+  safeInsertRunId?: string
+  steeringPending?: boolean
   systemType?: 'command' | 'error' | 'fork-divider' | 'tool-run'
   commandAction?: string
   commandData?: Record<string, unknown>
@@ -536,6 +540,12 @@ function uid(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
 }
 
+function assignPersistedMessageId(message: Message, persistedId: string) {
+  if (message.id === persistedId) return
+  message.renderKey ??= message.id
+  message.id = persistedId
+}
+
 export function alignWorkspaceChangeAssistantMessage(
   messages: Message[],
   change: WorkspaceRunChangeSummary | null | undefined,
@@ -552,7 +562,7 @@ export function alignWorkspaceChangeAssistantMessage(
   const message = messages.find(item => item.id === currentAssistantMessageId)
   const idAlreadyLoaded = messages.some(item => item.id === persistedAssistantMessageId)
   if (message && !idAlreadyLoaded) {
-    message.id = persistedAssistantMessageId
+    assignPersistedMessageId(message, persistedAssistantMessageId)
     return persistedAssistantMessageId
   }
   return idAlreadyLoaded ? persistedAssistantMessageId : currentAssistantMessageId
@@ -1144,6 +1154,13 @@ function mapHermesMessages(msgs: HermesMessage[], taskPlans: unknown[] = [], pre
     })
   }
   const restored = mergeTaskPlanMessages(result, taskPlans)
+  const renderKeys = new Map(previous.filter(m => m.renderKey).map(m => [m.id, m.renderKey]))
+  if (renderKeys.size) {
+    for (const message of restored) {
+      const key = renderKeys.get(message.id)
+      if (key) message.renderKey = key
+    }
+  }
   const restoredIds = new Set(restored.map(message => message.id))
   return mergeTaskPlanMessages(restored, previous.filter(message => message.taskPlan && restoredIds.has(message.id)).map(message => message.taskPlan))
 }
@@ -1479,6 +1496,7 @@ function createChatState(scopedSessionId?: string) {
   /** Inputs submitted locally that have not yet been acknowledged by the server. */
   const pendingUserMessageIds = new Map<string, Set<string>>()
   /** sessionId → server-owned safe-boundary insertion state */
+  const safeInsertRejection = ref<{ sessionId: string; generation?: string; unconfirmed?: boolean }>()
   const queueInsertionStates = ref<Map<string, QueueInsertionState>>(new Map())
   /** sessionId → queue ids that server reported as dequeued before the peer message arrived */
   const dequeuedQueueIds = ref<Map<string, Set<string>>>(new Map())
@@ -1804,7 +1822,7 @@ function createChatState(scopedSessionId?: string) {
         target.messages.push(message)
       }
       if (message) {
-        if (persistedId && !target.messages.some(m => m !== message && m.id === persistedId)) message.id = persistedId
+        if (persistedId && !target.messages.some(m => m !== message && m.id === persistedId)) assignPersistedMessageId(message, persistedId)
         if (summary) message.runUsage = summary
         if (taskReturn) message.personTaskReturn = taskReturn
       }
@@ -2540,28 +2558,28 @@ function createChatState(scopedSessionId?: string) {
     return true
   }
 
+  function removeArchivedSessions(ids: string[]) {
+    const archived = new Set(ids)
+    for (const id of archived) {
+      setBackgroundPending(id, 0)
+      clearMessageReference(id)
+      setAbortState(id, null)
+      clearSessionCompletedUnread(id)
+    }
+    sessions.value = sessions.value.filter(s => !archived.has(s.id))
+    if (activeSessionId.value && archived.has(activeSessionId.value)) {
+      if (sessions.value.length > 0) return switchSession(sessions.value[0].id)
+      clearActiveSession()
+    }
+  }
+
   async function archiveSession(sessionId: string): Promise<boolean> {
     const target = sessions.value.find(s => s.id === sessionId)
     const ok = await archiveSessionApi(sessionId)
     if (!ok) return false
-    setBackgroundPending(sessionId, 0)
-    sessions.value = sessions.value.filter(s => s.id !== sessionId)
-    clearMessageReference(sessionId)
-    setAbortState(sessionId, null)
-    if (completedUnreadSessions.value.has(sessionId)) {
-      const next = new Set(completedUnreadSessions.value)
-      next.delete(sessionId)
-      completedUnreadSessions.value = next
-    }
-    if (activeSessionId.value === sessionId) {
-      if (sessions.value.length > 0) {
-        await switchSession(sessions.value[0].id)
-      } else {
-        clearActiveSession()
-      }
-    } else if (target) {
-      await refreshSessionListOnly(sessionProfileFilter.value)
-    }
+    const wasActive = activeSessionId.value === sessionId
+    await removeArchivedSessions([sessionId])
+    if (!wasActive && target) await refreshSessionListOnly(sessionProfileFilter.value)
     return true
   }
 
@@ -3053,17 +3071,8 @@ function createChatState(scopedSessionId?: string) {
     const content = message ? `Error: ${message}` : 'Run failed'
     const msgs = getSessionMsgs(sessionId)
     const last = msgs[msgs.length - 1]
-    if (last?.isStreaming) {
-      // If the streaming message already has substantial content (the assistant
-      // produced a meaningful reply before the error), don't overwrite it —
-      // just close the stream and append a separate error message. Only
-      // overwrite when the message is still empty or trivially short, meaning
-      // the run failed before producing useful output.
-      const hasSubstantialContent = (last.content || '').trim().length > 100
-      if (hasSubstantialContent) {
-        updateMessage(sessionId, last.id, { isStreaming: false })
-        // fall through to append a separate error message
-      } else {
+    if (last?.role === 'assistant' && last.isStreaming) {
+      if (!last.content?.trim()) {
         updateMessage(sessionId, last.id, {
           role: 'assistant',
           content,
@@ -3072,6 +3081,7 @@ function createChatState(scopedSessionId?: string) {
         })
         return
       }
+      updateMessage(sessionId, last.id, { isStreaming: false })
     }
     if (last?.role === 'assistant' && last.systemType === 'error' && last.content === content) return
     addMessage(sessionId, {
@@ -3288,18 +3298,25 @@ function createChatState(scopedSessionId?: string) {
   }
 
   function removeQueuedMessage(sessionId: string, messageId: string) {
-    if (!dropQueuedUserMessage(sessionId, messageId)) return
+    // A hook can claim the item while cancellation is in flight. Keep the
+    // original text for the authoritative dequeue event in that case.
+    const insertion = queueInsertionStates.value.get(sessionId)
+    const awaitingSteering = insertion?.runtime === 'antigravity' && insertion.queueId === messageId && insertion.guarantee === 'strict'
+    if (!awaitingSteering && !dropQueuedUserMessage(sessionId, messageId)) return
     getChatRunSocket(runtimeTransport())?.emit('cancel_queued_run', {
       session_id: sessionId,
       queue_id: messageId,
     })
   }
 
-  function insertQueuedMessage(sessionId: string, messageId: string) {
-    if (!(queuedUserMessages.value.get(sessionId) || []).some(message => message.id === messageId)) return
+  function insertQueuedMessage(sessionId: string, messageId: string, mode: 'safe' | 'immediate' = 'immediate') {
+    const message = queuedUserMessages.value.get(sessionId)?.find(item => item.id === messageId)
+    if (!message || queueInsertionStates.value.has(sessionId) || (mode === 'safe' && !message.safeInsertRunId)) return
     getChatRunSocket(runtimeTransport())?.emit('insert_queued_run', {
-      session_id: sessionId,
-      queue_id: messageId,
+      session_id: sessionId, mode,
+      ...(mode === 'safe'
+        ? { safe_queue_id: messageId, expected_run_id: message.safeInsertRunId }
+        : { queue_id: messageId }),
     })
   }
 
@@ -3338,6 +3355,10 @@ function createChatState(scopedSessionId?: string) {
   function handleQueueInsertionUpdated(evt: RunEvent) {
     const sid = evt.session_id
     if (!sid) return
+    if (evt.phase === 'cancelled' && evt.guarantee === 'strict'
+      && evt.reason !== 'queued_message_removed' && evt.reason !== 'queue_empty' && evt.reason !== 'hard_stop') {
+      safeInsertRejection.value = { sessionId: sid, generation: evt.generation, unconfirmed: evt.reason === 'delivery_unconfirmed' }
+    }
     replaceQueueInsertionState(sid, evt)
   }
 
@@ -3358,6 +3379,8 @@ function createChatState(scopedSessionId?: string) {
         content,
         timestamp,
         queued: true,
+        steeringPending: peer.steering_pending === true,
+        safeInsertRunId: typeof peer.safe_insert_run_id === 'string' ? peer.safe_insert_run_id : undefined,
         systemType: role === 'command' ? 'command' as const : undefined,
       }]
     })
@@ -4319,6 +4342,7 @@ function createChatState(scopedSessionId?: string) {
               break
 
             case 'run.queued': {
+              if (evt.steered) closeStreamingAssistant()
               handleRunQueuedEvent(sid, evt)
               break
             }
@@ -4975,6 +4999,7 @@ function createChatState(scopedSessionId?: string) {
       if (eventRunMarker) activeRunMarker = eventRunMarker
       switch (evt.event) {
         case 'run.queued': {
+          if (evt.steered) closeStreamingAssistant()
           handleRunQueuedEvent(sid, evt)
           break
         }
@@ -5958,6 +5983,7 @@ function createChatState(scopedSessionId?: string) {
     queuedUserMessages,
     cancelledAttachmentDrafts,
     queueInsertionStates,
+    safeInsertRejection,
     activeMessageReference,
     pendingApprovals,
     applyPendingInboxEvent,
@@ -5987,6 +6013,7 @@ function createChatState(scopedSessionId?: string) {
     clearProviderFromSessions,
     deleteSession,
     archiveSession,
+    removeArchivedSessions,
     sendMessage,
     stopStreaming,
     respondApproval,

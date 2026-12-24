@@ -1,3 +1,5 @@
+import { canAccessWorkflowSession } from '../services/workflow/node-profile'
+import { isSessionReasoningEffort } from '../contracts/agents/reasoning-effort'
 import { personDisplayMessages, personDisplayPage, personDisplayMetadata, PERSON_DISPLAY_PROJECTION } from '../services/chat-run/person-display'
 import { personConversationFlows, personConversationTimeline } from '../services/person/flow-conversation'
 import { isPersonSession, isPrivatePersonSession, ownsPersonSession } from '../contracts/person-session'
@@ -7,6 +9,7 @@ import { agentDescriptor, agentSupportsSessionModelSwitching, isPluginAgentId } 
 import { withRunUsage } from '../public/usage'
 import { withPersonTaskReturns } from '../services/person/service'
 import { businessEvents } from '../services/webhooks/business-events'
+import { archiveSession, archiveSessions } from '../services/sessions/archive'
 import { publishSessionRemoval } from '../services/notifications/session-removal'
 import { getUsagePricing, saveUsagePricing, validateUsagePricing } from '../services/usage/usage-pricing'
 import { getAggregatedUsageStats } from '../services/usage/usage-stats'
@@ -156,17 +159,25 @@ function canAccessProfile(ctx: any, profile: string | null | undefined): boolean
 
 function filterByAllowedProfiles<T>(ctx: any, items: T[]): T[] {
   const allowed = allowedProfileSet(ctx)
-  if (!allowed) return items
-  return items.filter(item => allowed.has(((item as any).profile as string | null | undefined) || 'default'))
+  return items.filter(item => {
+    const session = item as { id: string; profile?: string | null; source?: string | null }
+    return (!allowed || allowed.has(session.profile || 'default')) && canAccessWorkflowSession(ctx.state?.user, session)
+  })
+}
+
+function sessionAccessError(ctx: any, session: any | null | undefined) {
+  if (ctx.method === 'GET' && ctx.state?.personTaskRead === session?.id) return
+  if (isPersonSession(session?.id) && ownsPersonSession(ctx.state?.user?.id, session)) return
+  if (isPrivatePersonSession(session?.id)) return { status: 404, error: 'Session not found' }
+  if (!session || (canAccessProfile(ctx, session.profile) && canAccessWorkflowSession(ctx.state?.user, session))) return
+  return { status: 403, error: `Profile "${session.profile || 'default'}" is not available for this user` }
 }
 
 function denySessionAccess(ctx: any, session: any | null | undefined): boolean {
-  if (ctx.method === 'GET' && ctx.state?.personTaskRead === session?.id) return false
-  if (isPersonSession(session?.id) && ownsPersonSession(ctx.state?.user?.id, session)) return false
-  if (isPrivatePersonSession(session?.id)) { ctx.status = 404; ctx.body = { error: 'Session not found' }; return true }
-  if (!session || canAccessProfile(ctx, session.profile)) return false
-  ctx.status = 403
-  ctx.body = { error: `Profile "${session.profile || 'default'}" is not available for this user` }
+  const denial = sessionAccessError(ctx, session)
+  if (!denial) return false
+  ctx.status = denial.status
+  ctx.body = { error: denial.error }
   return true
 }
 
@@ -225,8 +236,22 @@ function mergeHermesHistorySessions(
   }
 
   const localSessionsById = new Map(localSessions.map(session => [session.id, session]))
+  // Hermes can label a node conversation as api_server. Use the local workflow
+  // identity for authorization even when source filters excluded it from this page.
+  const missing = [...historySessionsById.keys()].filter(id => !localSessionsById.has(id))
+  for (let i = 0; i < missing.length; i += 500) {
+    const includeSessionIds = missing.slice(i, i + 500)
+    for (const item of localListSessions(undefined, 'workflow', includeSessionIds.length, { includeSessionIds })) {
+      localSessionsById.set(item.id, item)
+    }
+  }
   for (const [id, session] of historySessionsById) {
     const localSession = localSessionsById.get(id)
+    if (localSession?.source === 'workflow' && (!canAccessProfile(ctx, localSession.profile)
+      || !canAccessWorkflowSession(ctx.state?.user, localSession))) {
+      historySessionsById.delete(id)
+      continue
+    }
     if (localSession?.is_archived != null) session.is_archived = localSession.is_archived
     session.is_pinned = Number(localSession?.is_pinned || 0)
     session.push_enabled = Number(localSession?.push_enabled || 0) !== 0 ? 1 : 0
@@ -1220,6 +1245,7 @@ export async function getHermesSession(ctx: any) {
   // miss messages for Bridge-backed runs, while the local store is the source
   // used by chat rendering and compression.
   const localSession = localGetSessionDetail(ctx.params.id)
+  if (localSession?.source === 'workflow' && denySessionAccess(ctx, localSession)) return
   const localSessionProfile = (localSession?.profile || 'default') as string
   if (localSession && isHermesHistorySessionSource(localSession.source) && (!profile || localSessionProfile === profile)) {
     if (denySessionAccess(ctx, localSession)) return
@@ -1283,6 +1309,7 @@ export async function importHermesSession(ctx: any) {
 
   const existing = localGetSessionDetail(sessionId)
   if (existing) {
+    if (denySessionAccess(ctx, existing)) return
     ctx.body = { ok: true, imported: false, session: existing }
     return
   }
@@ -1506,6 +1533,12 @@ export async function batchRemove(ctx: any) {
       }
       continue
     }
+    if (existing?.source === 'workflow' && (!canAccessWorkflowSession(ctx.state?.user, existing)
+      || !canAccessProfile(ctx, existing.profile) || (target.profile && target.profile !== existing.profile))) {
+      results.failed++
+      results.errors.push({ id, error: 'Workflow session access denied' })
+      continue
+    }
     const targetProfile = target.profile || existing?.profile
     if (targetProfile && !canAccessProfile(ctx, targetProfile)) {
       results.failed++
@@ -1558,7 +1591,10 @@ export async function usageBatch(ctx: any) {
     ctx.body = {}
     return
   }
-  const idList = ids.split(',').filter(Boolean)
+  const idList = ids.split(',').filter(Boolean).filter(id => {
+    const session = localGetSession(id)
+    return !session || (canAccessProfile(ctx, session.profile) && canAccessWorkflowSession(ctx.state?.user, session))
+  })
   ctx.body = getUsageBatch(idList)
 }
 
@@ -1592,26 +1628,26 @@ export async function rename(ctx: any) {
 }
 
 export async function archive(ctx: any) {
-  const existing = localGetSession(ctx.params.id)
-  if (!existing) {
-    ctx.status = 404
-    ctx.body = { error: 'Session not found' }
+  const result = archiveSession(ctx.params.id, session => sessionAccessError(ctx, session))
+  if ('error' in result) {
+    ctx.status = result.status
+    ctx.body = { error: result.error }
     return
   }
-  if (denySessionAccess(ctx, existing)) return
-  if (existing.source === 'global_agent') {
-    ctx.status = 400
-    ctx.body = { error: 'Global agent sessions cannot be archived' }
-    return
-  }
-  const ok = localSetSessionArchived(ctx.params.id, true)
-  if (!ok) {
-    ctx.status = 500
-    ctx.body = { error: 'Failed to archive session' }
-    return
-  }
-  publishSessionRemoval(existing, 'archived')
   ctx.body = { ok: true }
+}
+
+export async function batchArchive(ctx: any) {
+  const sessions = ctx.request.body?.sessions
+  if (!Array.isArray(sessions) || !sessions.length || sessions.some(item =>
+    typeof item?.id !== 'string' || !item.id.trim() ||
+    typeof item.profile !== 'string' || !item.profile.trim())) {
+    ctx.status = 400
+    ctx.body = { error: 'Expected a non-empty sessions array with id and profile for each entry' }
+    return
+  }
+  // Check ownership per item so one inaccessible session does not reject the rest.
+  ctx.body = { results: await archiveSessions(sessions, session => sessionAccessError(ctx, session)) }
 }
 
 export async function unarchive(ctx: any) {
@@ -1771,7 +1807,6 @@ export async function setCategory(ctx: any) {
 }
 
 type SessionProviderApiMode = 'chat_completions' | 'codex_responses' | 'anthropic_messages'
-const SESSION_REASONING_EFFORTS = new Set(['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 
 function normalizeSessionApiMode(value: unknown): SessionProviderApiMode | undefined {
   const mode = typeof value === 'string' ? value.trim() : ''
@@ -1818,7 +1853,7 @@ export async function setModel(ctx: any) {
   }
   const rawEffort = reasoningEffort ?? reasoning_effort
   if (rawEffort !== undefined) {
-    if (typeof rawEffort !== 'string' || !SESSION_REASONING_EFFORTS.has(rawEffort.trim())) {
+    if (typeof rawEffort !== 'string' || !isSessionReasoningEffort(rawEffort.trim(), existing?.agent, isGlobalCodingAgent)) {
       ctx.status = 400
       ctx.body = { error: 'Invalid reasoningEffort' }
       return
@@ -1895,7 +1930,7 @@ export async function setReasoningEffort(ctx: any) {
     return
   }
   const reasoningEffort = rawEffort.trim()
-  if (!SESSION_REASONING_EFFORTS.has(reasoningEffort)) {
+  if (!isSessionReasoningEffort(reasoningEffort, existing.agent, isGlobalCodingAgentSession(existing))) {
     ctx.status = 400
     ctx.body = { error: 'Invalid reasoningEffort' }
     return
@@ -2350,6 +2385,7 @@ export async function getConversationMessagesPaginated(ctx: any) {
 
   const { getSessionDetailPaginated } = await import('../public/sessions')
   const localResult = getSessionDetailPaginated(ctx.params.id, offset, limit)
+  if (localResult?.session.source === 'workflow' && denySessionAccess(ctx, localResult.session)) return
   const result = localResult && (!profile || localResult.session.profile === profile)
     ? localResult
     : isHermesAgentAvailable()

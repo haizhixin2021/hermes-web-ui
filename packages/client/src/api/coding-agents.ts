@@ -96,6 +96,7 @@ export interface CodingAgentModelCatalog {
   models: CodingAgentModel[]
   checkedAt: string
   cached: boolean
+  refreshStatus?: Exclude<CodingAgentModelCatalog['status'], 'ready'>
 }
 
 export async function fetchCodingAgentModels(options: { agent?: CodingAgentId; refresh?: boolean; profile?: string } = {}) {
@@ -309,6 +310,7 @@ export interface CodingAgentQuotaStatus {
   asOf?: string
   checkedAt: string
   error?: string
+  errorCode?: 'reauth_required' | 'query_failed'
 }
 
 export interface CodingAgentTelemetryEntry {

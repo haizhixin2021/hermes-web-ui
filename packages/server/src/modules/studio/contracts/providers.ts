@@ -3,6 +3,8 @@
  * Synced from hermes-agent hermes_cli/models.py _PROVIDER_MODELS.
  */
 
+import { APIKEY_ORIGIN } from './api-relay'
+
 export const RETIRED_PROVIDER_MESSAGE = 'OpenCode Free is no longer supported. Use OpenCode Zen or OpenCode Go with an API key.'
 
 export function isRetiredProvider(provider: string): boolean {
@@ -54,7 +56,7 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     label: 'Codex-apikey.fan',
     value: 'fun-codex',
     builtin: true,
-    base_url: 'https://api.apikey.fan/v1',
+    base_url: `${APIKEY_ORIGIN}/v1`,
     api_mode: 'codex_responses',
     catalog_api_mode: 'codex_responses',
     models: [
@@ -69,7 +71,7 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     label: 'Claude-apikey.fan',
     value: 'fun-claude',
     builtin: true,
-    base_url: 'https://api.apikey.fan',
+    base_url: APIKEY_ORIGIN,
     api_mode: "anthropic_messages",
     catalog_api_mode: "anthropic_messages",
     models: [
@@ -259,7 +261,7 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     base_url: 'https://api.minimax.io/anthropic/v1',
     api_mode: 'anthropic_messages',
     catalog_api_mode: 'anthropic_messages',
-    models: ['MiniMax-M3.1-Flash', 'MiniMax-M3'],
+    models: ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3'],
   },
   {
     label: 'MiniMax Coding Plan (OAuth)',
@@ -277,7 +279,7 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     base_url: 'https://api.minimaxi.com/anthropic/v1',
     api_mode: 'anthropic_messages',
     catalog_api_mode: 'anthropic_messages',
-    models: ['MiniMax-M3.1-Flash', 'MiniMax-M3'],
+    models: ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3'],
   },
   {
     label: 'Alibaba Cloud',

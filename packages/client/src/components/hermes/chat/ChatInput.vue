@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { DEFAULT_REASONING_EFFORTS, agentReasoningEffortOptions, agentReasoningEffortValue, modelReasoningEfforts } from '@/utils/model-reasoning-effort'
+import { agentReasoningEffortOptions, agentReasoningEffortValue, modelReasoningEfforts } from '@/utils/model-reasoning-effort'
 import type { NativeEffortChoice } from '@/utils/native-model-families'
 import { isBuiltinEkkoSession, isExternalCodingAgentSession, isHermesSession } from '@/utils/hermes/session-agent'
 import { agentSupportsSessionModelSwitching } from '@/utils/agent-catalog'
@@ -14,11 +14,12 @@ import type { AgentPermissionMode } from '@/api/studio/agents'
 import { setModelContext } from '@/api/hermes/model-context'
 import { fetchSkills, type SkillCategory, type SkillInfo } from '@/api/hermes/skills'
 import { deleteSkillBundleApi, fetchSkillBundles, type SkillBundleInfo } from '@/api/hermes/skill-bundles'
-import { NSpin, NButton, NTooltip, NModal, NInputNumber, NPopover, NSlider, NDropdown, useDialog, useMessage, type DropdownOption } from 'naive-ui'
+import { NSpin, NButton, NTooltip, NModal, NInputNumber, NPopover, NDropdown, useDialog, useMessage, type DropdownOption } from 'naive-ui'
 import { computed, ref, nextTick, onMounted, onUnmounted, watch, h } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useToolTraceVisibility } from '@/composables/useToolTraceVisibility'
 import { extractClipboardFiles } from '@/utils/clipboard-files'
+import { readDroppedFiles } from '@/utils/dropped-files'
 import VoiceDialogueControls from './VoiceDialogueControls.vue'
 import BundleCreateModal from './BundleCreateModal.vue'
 import { BRIDGE_SESSION_COMMAND_DEFINITIONS } from '@/utils/hermes/bridge-session-commands'
@@ -26,6 +27,7 @@ import { clampChatInputHeight, isMobileChatInputViewport } from '@/utils/chat-in
 import { normalizeComposerVoiceTranscript, useComposerVoiceInput } from '@/composables/useComposerVoiceInput'
 import { extractRepresentativeVideoFrames, isVideoFile } from '@/utils/video-frame-extraction'
 import ImagePreviewOverlay from './ImagePreviewOverlay.vue'
+import ReasoningEffortSlider from './ReasoningEffortSlider.vue'
 import ScreenshotButton from './ScreenshotButton.vue'
 
 const chatStore = useChatStore()
@@ -103,26 +105,23 @@ function selectPermissionMode(mode: AgentPermissionMode) {
 
 const reasoningSession = computed(() => props.draft ? props.draftConfig : composerSession.value)
 const defaultReasoningEffortLabel = computed(() => t(props.reasoningEffortDisabled && isHermesSession(reasoningSession.value)
-  ? 'chat.reasoningEffort.options.default' : 'chat.reasoningEffort.options.none'))
+  ? 'chat.reasoningEffort.configDefaultLabel' : 'chat.reasoningEffort.emptyLabel'))
 const isMoaSession = computed(() => reasoningSession.value?.provider === 'moa')
 const isGlobalCodingAgentSession = computed(() => reasoningSession.value?.codingAgentMode === 'global')
 const isReadOnlyCodingAgentEffort = computed(() =>
   !props.draft && isGlobalCodingAgentSession.value && isExternalCodingAgentSession(composerSession.value)
   && !agentSupportsSessionModelSwitching(composerSession.value?.codingAgentId || composerSession.value?.agent || ''),
 )
-function effortLabel(value: string) {
-  return DEFAULT_REASONING_EFFORTS.includes(value) || ['ultra', 'disabled', 'enabled'].includes(value) ? t(`chat.reasoningEffort.options.${value}`) : value
-}
 const showReasoningEffort = ref(false)
 const reasoningEffortOptions = computed(() => agentReasoningEffortOptions(isGlobalCodingAgentSession.value && props.nativeEffortChoices
   ? props.nativeEffortChoices.map(choice => ({ value: choice.effort,
-    label: choice.effort ? effortLabel(choice.effort) : defaultReasoningEffortLabel.value })) : [
+    label: choice.effort || defaultReasoningEffortLabel.value })) : [
   { label: defaultReasoningEffortLabel.value, value: '' },
   ...(isGlobalCodingAgentSession.value ? props.nativeReasoningEfforts || [] : props.scopedReasoningEfforts ?? modelReasoningEfforts(
     appStore.profileModelGroups?.find(entry => entry.profile === (reasoningSession.value?.profile || profilesStore.activeProfileName))?.groups || appStore.modelGroups || [],
     reasoningSession.value?.provider || appStore.selectedProvider || '',
     reasoningSession.value?.model || appStore.selectedModel || '',
-  )).map(value => ({ label: effortLabel(value), value })),
+  )).map(value => ({ label: value, value })),
 ]))
 const requestedReasoningEffort = computed<string>(() =>
   ((props.draft || props.managedReasoningEffort) ? props.reasoningEffort : composerSession.value?.reasoningEffort
@@ -135,32 +134,10 @@ const reasoningEffortSliderValue = computed(() => {
   const index = reasoningEffortOptions.value.findIndex(option => option.value === currentReasoningEffort.value)
   return index >= 0 ? index : 0
 })
-const reasoningEffortAccentColors: Record<string, string> = {
-  '': '#94a3b8',
-  none: '#2ac8e9',
-  disabled: '#2ac8e9',
-  enabled: '#b9d93a',
-  minimal: '#2bd9b4',
-  low: '#4ed786',
-  medium: '#b9d93a',
-  high: '#f9c33c',
-  xhigh: '#f77734',
-  max: '#ef4444',
-  ultra: '#ef4444',
-}
-const reasoningEffortAccentStyle = computed(() => ({
-  '--reasoning-effort-accent-color': reasoningEffortAccentColors[currentReasoningEffort.value]
-    || reasoningEffortAccentColors[''],
-}))
 const supportsNativeReasoning = computed(() => (props.nativeReasoningEfforts?.length || 0) > 0)
 const canEditReasoningEffort = computed(() => !props.reasoningEffortDisabled && !isReadOnlyCodingAgentEffort.value && (!isGlobalCodingAgentSession.value || (supportsNativeReasoning.value && reasoningEffortOptions.value.length > 1
   && (!currentReasoningEffort.value || reasoningEffortOptions.value.some(option => option.value === currentReasoningEffort.value)))))
-const reasoningEffortLabel = computed<string>(() => {
-  const v = currentReasoningEffort.value
-  if (!v) return defaultReasoningEffortLabel.value
-  const opt = reasoningEffortOptions.value.find(o => o.value === v)
-  return opt?.label || effortLabel(v)
-})
+const reasoningEffortLabel = computed(() => currentReasoningEffort.value || defaultReasoningEffortLabel.value)
 function onReasoningEffortChange(value: string | null | undefined) {
   if (!canEditReasoningEffort.value) return
   if (props.draft || props.managedReasoningEffort) {
@@ -193,12 +170,8 @@ watch([reasoningEffortOptions, requestedReasoningEffort, canEditReasoningEffort]
     onReasoningEffortChange(fallback)
   }
 }, { immediate: true })
-function reasoningEffortSliderLabel(value: number) {
-  return reasoningEffortOptions.value[Math.round(value)]?.label || reasoningEffortLabel.value
-}
-function onReasoningEffortSliderChange(value: number | [number, number]) {
-  const numericValue = Array.isArray(value) ? value[0] : value
-  const option = reasoningEffortOptions.value[Math.round(numericValue)]
+function onReasoningEffortSliderChange(index: number) {
+  const option = reasoningEffortOptions.value[index]
   if (option) onReasoningEffortChange(option.value)
 }
 
@@ -1066,7 +1039,8 @@ function handleDrop(e: DragEvent) {
   e.preventDefault()
   dragCounter.value = 0
   isDragging.value = false
-  const files = Array.from(e.dataTransfer?.files || [])
+  const { files, folders } = readDroppedFiles(e.dataTransfer)
+  if (folders.length) message.warning(t('chat.foldersNotAttachable', { names: folders.join(', ') }))
   if (!files.length) return
   addFiles(files)
 }
@@ -1081,7 +1055,14 @@ function focusComposer() {
   nextTick(() => textareaRef.value?.focus())
 }
 
-defineExpose({ addFiles, focusComposer })
+function appendReview(sessionId: string, text: string): boolean {
+  if (!sessionId || getActiveDraftSessionId() !== sessionId || composerSession.value?.id !== sessionId || !text) return false
+  inputText.value = [inputText.value, text].filter(Boolean).join('\n\n')
+  focusComposer()
+  return true
+}
+
+defineExpose({ addFiles, focusComposer, appendReview })
 
 // --- Send ---
 
@@ -1591,28 +1572,22 @@ function openAttachmentPreview(attachment: Attachment) {
               </NTooltip>
             </template>
 
-            <div class="reasoning-effort-slider-popover" :style="reasoningEffortAccentStyle" @keydown.esc.stop="showReasoningEffort = false">
+            <div class="reasoning-effort-slider-popover" @keydown.esc.stop="showReasoningEffort = false">
               <div class="reasoning-effort-slider-heading">
                 <span>{{ t('chat.reasoningEffort.tooltip') }}</span>
-                <strong>{{ reasoningEffortLabel }}</strong>
+                <span class="reasoning-effort-slider-hint">{{ t('chat.reasoningEffort.dragHint', { count: reasoningEffortOptions.length }) }}</span>
               </div>
-              <NSlider
-                class="reasoning-effort-slider"
-                :class="{ 'reasoning-effort-slider--max': currentReasoningEffort === 'max' }"
-                :value="reasoningEffortSliderValue"
-                :min="0"
-                :max="reasoningEffortOptions.length - 1"
-                :disabled="!canEditReasoningEffort || reasoningEffortOptions.length <= 1"
-                :step="1"
-                :format-tooltip="reasoningEffortSliderLabel"
-                @update:value="onReasoningEffortSliderChange"
+              <ReasoningEffortSlider
+                :index="reasoningEffortSliderValue"
+                :count="reasoningEffortOptions.length"
+                :effort="currentReasoningEffort"
+                :label="reasoningEffortLabel"
+                :disabled="!canEditReasoningEffort"
+                @change="onReasoningEffortSliderChange"
               />
               <div class="reasoning-effort-slider-range" aria-hidden="true">
                 <span>{{ reasoningEffortOptions[0].label }}</span>
                 <span>{{ reasoningEffortOptions[reasoningEffortOptions.length - 1].label }}</span>
-              </div>
-              <div class="reasoning-effort-slider-hint">
-                {{ t('chat.reasoningEffort.dragHint', { count: reasoningEffortOptions.length }) }}
               </div>
             </div>
           </NPopover>
@@ -1991,129 +1966,19 @@ function openAttachmentPreview(attachment: Attachment) {
 }
 
 .reasoning-effort-slider-hint {
-  margin-top: 6px;
-  color: $text-muted;
+  color: $text-secondary;
   font-size: calc(var(--font-size-base, 14px) * 11 / 14);
-  text-align: center;
 }
 
 .reasoning-effort-slider-heading {
   margin-bottom: 10px;
   color: $text-secondary;
   font-size: calc(var(--font-size-base, 14px) * 12 / 14);
-
-  strong {
-    color: var(--reasoning-effort-accent-color);
-    font-weight: 600;
-  }
-}
-
-.reasoning-effort-slider {
-  --n-handle-size: 24px !important;
-  --n-rail-height: 10px !important;
-  --reasoning-effort-gradient-width: min(314px, calc(100vw - 70px));
-  margin: 0 3px;
-
-  :deep(.n-slider-rail) {
-    background: rgba(var(--text-primary-rgb), 0.14);
-  }
-
-  :deep(.n-slider-rail__fill) {
-    background: linear-gradient(
-      90deg,
-      #38bdf8 0%,
-      #22d3ee 20%,
-      #34d399 40%,
-      #facc15 62%,
-      #fb923c 82%,
-      #ef4444 100%
-    );
-    background-position: left center;
-    background-repeat: no-repeat;
-    background-size: var(--reasoning-effort-gradient-width) 100%;
-    box-shadow: 0 0 8px rgba(56, 189, 248, 0.24);
-  }
-
-  :deep(.n-slider-handle) {
-    border: 2px solid rgba(255, 255, 255, 0.92);
-    background: #f8fafc;
-    box-shadow: 0 2px 8px rgba(24, 18, 44, 0.38);
-  }
-}
-
-.reasoning-effort-slider--max {
-  :deep(.n-slider-handle) {
-    position: relative;
-    overflow: hidden;
-    isolation: isolate;
-    border-radius: 50%;
-    border-color: rgba(255, 255, 255, 0.96);
-    background:
-      radial-gradient(circle at 24% 24%, #38bdf8 0 14%, transparent 34%),
-      radial-gradient(circle at 78% 22%, #facc15 0 15%, transparent 36%),
-      radial-gradient(circle at 78% 78%, #ef4444 0 16%, transparent 38%),
-      radial-gradient(circle at 22% 76%, #34d399 0 15%, transparent 36%),
-      conic-gradient(from 30deg, #22d3ee, #34d399, #facc15, #fb923c, #ef4444, #a855f7, #38bdf8, #22d3ee);
-    background-size: 150% 150%, 145% 145%, 155% 155%, 145% 145%, 180% 180%;
-    box-shadow:
-      0 0 0 1px rgba(255, 255, 255, 0.38),
-      0 0 12px rgba(239, 68, 68, 0.46),
-      0 3px 9px rgba(24, 18, 44, 0.44);
-    animation: reasoning-effort-max-liquid 3.6s ease-in-out infinite;
-  }
-
-  :deep(.n-slider-handle::after) {
-    content: '';
-    position: absolute;
-    inset: 2px 5px 11px 5px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.5);
-    filter: blur(1px);
-    animation: reasoning-effort-max-highlight 2.8s ease-in-out infinite;
-  }
-}
-
-@keyframes reasoning-effort-max-liquid {
-  0%, 100% {
-    background-position: 0% 20%, 100% 0%, 100% 100%, 0% 100%, 50% 50%;
-    background-size: 150% 150%, 145% 145%, 155% 155%, 145% 145%, 180% 180%;
-  }
-
-  33% {
-    background-position: 65% 0%, 55% 70%, 30% 100%, 0% 35%, 100% 35%;
-    background-size: 175% 135%, 135% 175%, 165% 140%, 140% 165%, 210% 170%;
-  }
-
-  66% {
-    background-position: 100% 70%, 20% 100%, 0% 35%, 75% 0%, 0% 70%;
-    background-size: 135% 175%, 170% 140%, 140% 170%, 170% 135%, 170% 210%;
-  }
-}
-
-@keyframes reasoning-effort-max-highlight {
-  0%, 100% {
-    opacity: 0.72;
-    transform: translate(-1px, -1px) rotate(0deg);
-  }
-
-  50% {
-    opacity: 0.42;
-    transform: translate(3px, 2px) rotate(180deg);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .reasoning-effort-slider--max {
-    :deep(.n-slider-handle),
-    :deep(.n-slider-handle::after) {
-      animation: none;
-    }
-  }
 }
 
 .reasoning-effort-slider-range {
-  margin-top: 4px;
-  color: $text-muted;
+  margin-top: 5px;
+  color: $text-secondary;
   font-size: calc(var(--font-size-base, 14px) * 10 / 14);
 }
 
@@ -2235,15 +2100,11 @@ function openAttachmentPreview(attachment: Attachment) {
   }
 
   .reasoning-effort-label {
-    max-width: 48px;
+    max-width: 6em;
   }
 
   .reasoning-effort-slider-popover {
-    width: min(240px, calc(100vw - 64px));
-  }
-
-  .reasoning-effort-slider {
-    --reasoning-effort-gradient-width: min(234px, calc(100vw - 70px));
+    width: min(240px, calc(100vw - 132px));
   }
 
   .context-info {

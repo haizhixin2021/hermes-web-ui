@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createDecipheriv, createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { userInfo } from 'node:os'
 import { join } from 'node:path'
 import { parse as parseToml } from 'smol-toml'
@@ -16,13 +16,17 @@ const execFileAsync = promisify(execFile)
 export interface DetectedCodingAgentCredential {
   account: CodingAgentAccountStatus
   accessToken?: string
-  refreshToken?: string
+  accessTokenExpiresAt?: number
+  accessTokenExpired?: boolean
+  discoveryFailed?: boolean
   accountId?: string
   apiKey?: string
   baseUrl?: string
 }
 
 export interface AccountDiscoveryOptions extends AccountCliOptions {
+  now?: () => Date
+  antigravityUnifiedDefault?: () => Promise<boolean | undefined>
   cursorCli?: 'grok-build'
   platform?: NodeJS.Platform
   username?: string
@@ -368,6 +372,19 @@ async function detectCopilot(options: AccountDiscoveryOptions): Promise<Detected
   }
 }
 
+// agy 1.5.29 opts in to the marked session. 1.5.30 selects it by default.
+// Never probe the inactive slot: it can belong to a different Google account.
+async function useUnifiedSession(marker: string, env: NodeJS.ProcessEnv, options: AccountDiscoveryOptions) {
+  try {
+    await stat(marker)
+  } catch (error: any) {
+    return error.code === 'ENOENT' ? false : undefined
+  }
+  const override = env.AGY_UNIFIED_LOGIN?.toLowerCase()
+  if (override) return ['true', '1', 'on'].includes(override)
+  return options.antigravityUnifiedDefault?.().catch(() => undefined)
+}
+
 async function detectAntigravity(
   home: string,
   env: NodeJS.ProcessEnv,
@@ -394,58 +411,74 @@ async function detectAntigravity(
     }
   }
 
-  let rawSecret: string | null = null
-  let source = 'antigravity-token-file'
   const platform = options.platform || process.platform
+  const tokenFile = join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+  // Linux agy marks the file beside the token. A root marker can outlive logout there.
+  const marker = platform === 'linux'
+    ? tokenFile + '-unified-session'
+    : join(home, '.gemini', 'antigravity-unified-session')
+  const unified = await useUnifiedSession(marker, env, options)
+  const unreadable = { account: { ...baseAccount, supported: false }, discoveryFailed: true }
+  if (unified === undefined) return unreadable
+  const suffix = unified ? '-unified' : ''
+  let rawSecret: string | null = null
+  let source = 'antigravity-token-file' + suffix
 
   if (platform === 'darwin') {
     const keychainReader = options.readKeychain || defaultReadMacKeychain
-    const fromKeychain = await keychainReader('gemini', 'antigravity')
+    const fromKeychain = await keychainReader('gemini', 'antigravity' + suffix)
     if (fromKeychain) {
       rawSecret = decodeGoKeyringSecret(fromKeychain)
-      source = 'antigravity-keychain'
+      source = 'antigravity-keychain' + suffix
     }
   }
 
   if (!rawSecret) {
-    const fileContent = await readTextFile(join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'))
-    if (fileContent) rawSecret = decodeGoKeyringSecret(fileContent)
+    try {
+      rawSecret = decodeGoKeyringSecret(await readFile(tokenFile + suffix, 'utf8'))
+    } catch (error: any) {
+      return error.code === 'ENOENT' ? { account: baseAccount } : unreadable
+    }
   }
 
   if (rawSecret) {
     try {
       const parsed = JSON.parse(rawSecret) as Record<string, any>
-      const tok = parsed?.token && typeof parsed.token === 'object' ? parsed.token as Record<string, any> : parsed
+      const nested = parsed?.token && typeof parsed.token === 'object' && !Array.isArray(parsed.token)
+      if (unified && (!nested || parsed.auth_method !== 'consumer')) return unreadable
+      const tok = nested ? parsed.token : parsed
       const accessToken = typeof tok?.access_token === 'string' ? tok.access_token.trim() : ''
-      const refreshToken = typeof tok?.refresh_token === 'string' ? tok.refresh_token.trim() : ''
+      const hasRefresh = typeof tok?.refresh_token === 'string' && Boolean(tok.refresh_token.trim())
+      if (unified && !hasRefresh) return { account: baseAccount }
       const idEmail = typeof parsed?.id_token_email === 'string' ? parsed.id_token_email.trim() : ''
       const jwtClaims = accessToken ? decodeJwtPayload(accessToken) : null
       const email = idEmail || (typeof jwtClaims?.email === 'string' ? jwtClaims.email.trim() : '')
-      const expiryRaw = tok?.expiry || tok?.expiry_date
-      const expiryMs = typeof expiryRaw === 'number'
-        ? (expiryRaw > 1_000_000_000_000 ? expiryRaw : expiryRaw * 1000)
-        : typeof expiryRaw === 'string'
-          ? Date.parse(expiryRaw)
-          : NaN
-      const expired = Boolean(Number.isFinite(expiryMs) && expiryMs > 0 && expiryMs <= Date.now() && !refreshToken)
+      const expiryRaw = tok?.expiry ?? tok?.expiry_date ?? jwtClaims?.exp
+      const expiry = typeof expiryRaw === 'string' && /^\d+$/.test(expiryRaw) ? Number(expiryRaw) : expiryRaw
+      const expiryMs = typeof expiry === 'number'
+        ? (expiry >= 1_000_000_000_000 ? expiry : expiry * 1000)
+        : typeof expiry === 'string' ? Date.parse(expiry) : NaN
+      const accessTokenExpiresAt = Number.isFinite(expiryMs) ? expiryMs : undefined
+      const expired = !accessToken || (accessTokenExpiresAt !== undefined && accessTokenExpiresAt <= (options.now?.().getTime() ?? Date.now()))
 
-      if (accessToken || refreshToken || email) {
+      if (accessToken || hasRefresh || email) {
         return {
           account: {
             ...baseAccount,
             signedIn: true,
             label: email || 'Google',
-            expired,
+            expired: expired && !hasRefresh,
             source,
           },
           accessToken: accessToken || undefined,
-          refreshToken: refreshToken || undefined,
+          accessTokenExpiresAt,
+          accessTokenExpired: expired,
         }
       }
-    } catch { /* ignore malformed keyring/file payload */ }
+    } catch { /* Never surface credential contents or JSON errors. */ }
   }
 
-  return { account: baseAccount }
+  return unreadable
 }
 
 async function detectGrok(
@@ -463,25 +496,35 @@ async function detectGrok(
   }
 
   const auth = await readJsonFile(env.GROK_AUTH_PATH?.trim() || join(grokHome, 'auth.json'))
+  let expiredSession: DetectedCodingAgentCredential | undefined
   if (auth) {
-    const entries = Object.keys(auth).sort().map(key => auth[key])
-    for (const entry of entries) {
+    const now = options.now?.().getTime() ?? Date.now()
+    for (const scope of Object.keys(auth).sort()) {
+      const entry = auth[scope]
       if (!entry || typeof entry !== 'object') continue
-      const key = typeof (entry as any).key === 'string' ? (entry as any).key.trim() : ''
+      const key = typeof entry.key === 'string' ? entry.key.trim() : ''
       if (!key) continue
-      const email = typeof (entry as any).email === 'string' ? (entry as any).email.trim() : ''
-      const expiresAtRaw = typeof (entry as any).expires_at === 'string' ? Date.parse((entry as any).expires_at) : NaN
-      const expired = Boolean(Number.isFinite(expiresAtRaw) && expiresAtRaw > 0 && expiresAtRaw <= Date.now())
-      return {
+      const email = typeof entry.email === 'string' ? entry.email.trim() : ''
+      const expiresAt = typeof entry.expires_at === 'string' ? Date.parse(entry.expires_at) : NaN
+      const accessTokenExpiresAt = Number.isFinite(expiresAt) ? expiresAt : undefined
+      const accessTokenExpired = accessTokenExpiresAt !== undefined && accessTokenExpiresAt <= now
+      // Only the CLI should consume a rotating refresh token.
+      const renewable = typeof entry.refresh_token === 'string' && Boolean(entry.refresh_token.trim())
+      const credential: DetectedCodingAgentCredential = {
         account: {
           ...baseAccount,
           signedIn: true,
           label: email || 'Grok',
-          expired,
+          expired: accessTokenExpired && !renewable,
           source: 'grok-auth-json',
         },
+        accountId: typeof entry.user_id === 'string' ? entry.user_id.trim() || undefined : undefined,
         accessToken: key,
+        accessTokenExpiresAt,
+        accessTokenExpired,
       }
+      if (!credential.account.expired) return credential
+      expiredSession ??= credential
     }
   }
 
@@ -508,7 +551,7 @@ async function detectGrok(
     }
   }
 
-  return { account: baseAccount }
+  return expiredSession ?? { account: baseAccount }
 }
 
 async function detectCursor(

@@ -65,6 +65,52 @@ test('can start an Ekko chat while Agent inventory is pending or fails', async (
   await expect.poll(() => page.evaluate(() => (window as any).credentialFixture.created[0]?.agent)).toBe('ekko-agent')
 })
 
+test('a native Codex chat displays and restores raw reasoning levels from the model catalog', async ({ page }) => {
+  await mountChat(page)
+  const model = 'gpt-6.3-astra'
+  const reasoningEfforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
+  let saved = 'medium'
+  await page.route('**/api/coding-agents/models?*', route => route.fulfill({ json: {
+    agents: [{ agentId: 'codex', status: 'ready', models: [{ id: model, name: model, reasoningEfforts }] }],
+  } }))
+  await page.route(/\/api\/studio\/sessions(?:\?|$)/, route => {
+    const global = new URL(route.request().url()).searchParams.get('source') === 'global_agent'
+    return route.fulfill({ json: { sessions: global ? [] : [{
+      id: 'astra', source: 'coding_agent', agent: 'codex', agent_mode: 'global', provider: 'global',
+      profile: 'default', title: 'Astra', started_at: 1, model, message_count: 2, reasoning_effort: saved,
+    }] } })
+  })
+  await page.route('**/api/studio/sessions/astra/reasoning-effort', route => {
+    saved = route.request().postDataJSON().reasoningEffort
+    return route.fulfill({ json: { ok: true, reasoning_effort: saved } })
+  })
+  await page.goto('/__chat_credentials__?session=astra')
+  const label = page.locator('.reasoning-effort-label')
+  await expect(label).toHaveText('medium')
+  await page.locator('.reasoning-effort-button').click()
+  await expect(page.locator('.reasoning-effort-slider-range span')).toHaveText(['low', 'persistent'])
+  const control = page.locator('.effort-control')
+  await expect(control.locator('.effort-value')).toHaveText('medium')
+  await expect(control.locator('canvas')).toBeVisible()
+  const rail = page.locator('.reasoning-effort-slider .n-slider-rail')
+  const box = (await rail.boundingBox())!
+  await page.mouse.click(box.x + box.width - 1, box.y + box.height / 2)
+  await expect.poll(() => saved).toBe('persistent')
+  await expect(control.locator('.effort-value')).toHaveText('persistent')
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await control.getByRole('slider').press('ArrowLeft')
+  await expect.poll(() => saved).toBe('ultra')
+  await expect(control.locator('.effort-value')).toHaveText('ultra')
+  await control.getByRole('slider').press('ArrowRight')
+  await expect.poll(() => saved).toBe('persistent')
+  await control.getByRole('slider').press('Escape')
+  await expect(control.locator('canvas')).toHaveCount(0)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.reload()
+  await expect(label).toHaveText('persistent')
+  expect(await label.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+})
+
 type PermissionSaveError = { status: number; json: Record<string, string> }
 async function mountPermissionChat(page: Page, checkSave: (route: Route) => PermissionSaveError | void) {
   await mountChat(page)
@@ -128,4 +174,22 @@ test('changes permission in place using the current login and preserves the draf
   await expect(draft).toHaveValue('My unsent message')
   expect(writes).toEqual([`Bearer ${token}`])
   expect(signIns).toBe(0)
+})
+
+test('sends a new chat with the selected frontend profile despite a saved default form', async ({ page }) => {
+  await mountChat(page)
+  await page.goto('/__chat_credentials__')
+  await page.getByRole('button', { name: 'New Chat', exact: true }).click()
+  await page.getByRole('button', { name: 'Chat settings', exact: true }).click()
+  await page.locator('.new-chat-settings-panel input[type=password]').fill('default-only-key')
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('hermes_new_chat_form_v1:1:credential'))).toContain('default-only-key')
+  await page.evaluate(() => localStorage.setItem('hermes_active_profile_name', 'coder'))
+  await page.goto('/__chat_credentials__?configured=1')
+  await page.getByRole('button', { name: 'New Chat', exact: true }).click()
+  await page.locator('.new-chat-compose textarea').fill('check profile')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).credentialFixture.created[0])).toMatchObject({
+    profile: 'coder', provider: 'custom:coder', model: 'model-b',
+  })
+  expect(await page.evaluate(() => (window as any).credentialFixture.created[0].apiKey)).toBeUndefined()
 })

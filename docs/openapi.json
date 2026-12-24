@@ -3,7 +3,7 @@
   "info": {
     "title": "Ekko Studio API",
     "description": "Ekko Studio API — chat sessions, scheduled jobs, platform channels, model management, skills, memory, logs, file browser, group chat, and terminal.",
-    "version": "0.8.40"
+    "version": "0.8.48"
   },
   "servers": [
     {
@@ -15,6 +15,10 @@
     {
       "name": "Person",
       "description": "Account-owned assistant, independent memory, task execution, decisions and durable schedules"
+    },
+    {
+      "name": "Studio Devices",
+      "description": "Local Desktop access to connected Studio sessions"
     },
     {
       "name": "Desktop Browser",
@@ -654,6 +658,50 @@
         }
       }
     },
+    "/api/auth/app-token/refresh": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Create refresh",
+        "description": "POST /api/auth/app-token/refresh",
+        "operationId": "appTokenRefresh",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "token": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "token"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/auth/avatar": {
       "get": {
         "tags": [
@@ -1034,6 +1082,32 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/auth/private-network": {
+      "get": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Get private-network",
+        "description": "GET /api/auth/private-network",
+        "operationId": "privateNetworkAccess",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Not found"
           }
         }
       }
@@ -4339,6 +4413,127 @@
             }
           }
         ]
+      }
+    },
+    "/api/desktop/device-sessions": {
+      "post": {
+        "tags": [
+          "Studio Devices"
+        ],
+        "summary": "Discover Studio devices, browse and import sessions or use an authorized terminal",
+        "description": "Requires a local Desktop super administrator or their authenticated run. list returns count and devices with working automatic login. sessions uses device_id and returns a page. context and import require device_id and remote_session_id. Only explicitly requested imports create a new session in the local Profile, using the full visible transcript without tools or attachments. Terminal operations require a chat-bound run or the current private context_id, separate Desktop consent for device_id and a remote administrator. One terminal per chat and device, closed after five idle minutes. terminal_exec opens on demand and requires command.",
+        "operationId": "requestDeviceSessions",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Local Desktop administrator required"
+          },
+          "409": {
+            "description": "Terminal busy, closed, cancelled or at capacity"
+          },
+          "422": {
+            "description": "The session has no visible conversation to import"
+          },
+          "502": {
+            "description": "Remote device, login or session unavailable"
+          },
+          "503": {
+            "description": "Desktop device service unavailable"
+          },
+          "504": {
+            "description": "Command timed out and the terminal closed"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "action"
+                ],
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "list",
+                      "sessions",
+                      "context",
+                      "import",
+                      "terminal_open",
+                      "terminal_exec",
+                      "terminal_close"
+                    ]
+                  },
+                  "device_id": {
+                    "type": "string",
+                    "description": "Opaque identifier returned by list."
+                  },
+                  "remote_session_id": {
+                    "type": "string",
+                    "description": "Identifier returned by sessions."
+                  },
+                  "context_id": {
+                    "type": "string",
+                    "description": "Current turn identity for shared-profile terminal calls."
+                  },
+                  "terminal_id": {
+                    "type": "string",
+                    "description": "Optional terminal identity guard for exec or close."
+                  },
+                  "command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 8192
+                  },
+                  "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 600000,
+                    "default": 30000
+                  },
+                  "remote_profile": {
+                    "type": "string",
+                    "description": "Optional Profile filter for sessions."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 1000000,
+                    "default": 0
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 50
+                  },
+                  "turns": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000,
+                    "description": "Recent user turns for context only. Omit to read the entire transcript."
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/devices/link-info": {
@@ -11190,13 +11385,14 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "allowFallback": {
+                    "type": "boolean"
+                  },
                   "source": {
-                    "type": "object",
-                    "additionalProperties": true
+                    "type": "string"
                   },
                   "version": {
-                    "type": "object",
-                    "additionalProperties": true
+                    "type": "string"
                   }
                 }
               }
@@ -11269,13 +11465,14 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "allowFallback": {
+                    "type": "boolean"
+                  },
                   "source": {
-                    "type": "object",
-                    "additionalProperties": true
+                    "type": "string"
                   },
                   "version": {
-                    "type": "object",
-                    "additionalProperties": true
+                    "type": "string"
                   }
                 }
               }
@@ -20899,7 +21096,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "Selected owned conversation; omitted returns shared settings with session=null and creates no conversation."
+            "description": "Select an owned Bot to read memories, schedules and pending questions from its project. Omit to read shared settings with session=null and the unclassified scope. The project picker list is returned in both cases."
           },
           {
             "name": "include_flows",
@@ -21067,7 +21264,7 @@
           "Person"
         ],
         "summary": "Create conversations",
-        "description": "Create an account-owned, user-named conversation with a generated session ID and a persisted bot_type (defaults to zhezhe). Duplicate BOT names return HTTP 409 with code PERSON_BOT_NAME_EXISTS; concurrent creates are checked in the insertion transaction. Optional model and reasoning_effort apply only to the new conversation. Omitted, null or blank workspace creates an independent default directory using the Ekko single-chat directory manager. A nonblank workspace must be an existing accessible absolute directory. Its real path is persisted only for this Bot; old bindings and account settings are unchanged. Directory provisioning or access failures return HTTP 409 with code WORKSPACE_UNAVAILABLE. Workspace files survive conversation deletion; running an existing Bot never silently changes or recreates its bound directory. Optional expected_revision is checked before creation. Unknown bot types are rejected. Memory and Agent presets remain shared across the account.",
+        "description": "Create an account-owned, user-named conversation with a generated session ID and a persisted bot_type (defaults to zhezhe). Duplicate BOT names return HTTP 409 with code PERSON_BOT_NAME_EXISTS; concurrent creates are checked in the insertion transaction. Optional model and reasoning_effort apply only to the new conversation. Omitted, null or blank workspace creates an independent default directory using the Ekko single-chat directory manager. A nonblank workspace must be an existing accessible absolute directory. Its real path is persisted only for this Bot; old bindings and account settings are unchanged. Directory provisioning or access failures return HTTP 409 with code WORKSPACE_UNAVAILABLE. Workspace files survive conversation deletion; running an existing Bot never silently changes or recreates its bound directory. Optional expected_revision is checked before creation. Unknown bot types are rejected. Memory, Bot history and tasks are scoped to the selected project. Unclassified Bots retain the existing shared memory store. Agent presets belong to the account.",
         "operationId": "conversationCreate",
         "security": [
           {
@@ -21092,6 +21289,11 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "project_id": {
+                    "type": "string",
+                    "nullable": true,
+                    "description": "Owned project ID, or null for uncategorized."
+                  },
                   "title": {
                     "type": "string",
                     "minLength": 1,
@@ -21152,7 +21354,7 @@
           "Person"
         ],
         "summary": "Delete :id",
-        "description": "Delete the owned conversation and its task graph after stopping main and worker executions. Cancels schedules and callbacks; waits for native stop acknowledgement. Keeps account memory, settings, workspace files and other conversations. No data migration or task reassignment.",
+        "description": "Delete the owned conversation and its task graph after stopping main and worker executions. Cancels schedules and callbacks; waits for native stop acknowledgement. Preserves shared memories, settings, workspace files and other conversations. No data migration or task reassignment.",
         "operationId": "conversationDelete",
         "security": [
           {
@@ -21191,6 +21393,66 @@
                 },
                 "required": [
                   "expected_history_revision"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/studio/person/conversations/{id}/project": {
+      "put": {
+        "tags": [
+          "Person"
+        ],
+        "summary": "Update project",
+        "description": "Move an owned Bot to an owned project or null for unassigned. Send its observed project as expected_project_id. Returns id, project_id and project_name. Returns 409 for a concurrent change or pending Bot work. Task and history visibility follow the Bot; project memories stay in their own stores.",
+        "operationId": "conversationMove",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "project_id": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "expected_project_id": {
+                    "type": "string",
+                    "nullable": true
+                  }
+                },
+                "required": [
+                  "project_id",
+                  "expected_project_id"
                 ]
               }
             }
@@ -21519,7 +21781,7 @@
           "Person"
         ],
         "summary": "Delete Person memory",
-        "description": "Studio user login required. Permanently delete one account-owned memory card at its current revision. New memories and corrections are made through the Person conversation.",
+        "description": "Studio user login required. Pass the Bot session_id to select the project memory store. Permanently delete one owned memory card at its current revision. New memories and corrections are made through the Person conversation.",
         "operationId": "memory",
         "security": [
           {
@@ -21544,6 +21806,10 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "session_id": {
+                    "type": "string",
+                    "description": "Select the owned Bot and its project memory store."
+                  },
                   "id": {
                     "type": "string"
                   },
@@ -21593,6 +21859,139 @@
             "description": "Not found"
           }
         }
+      }
+    },
+    "/api/studio/person/projects": {
+      "post": {
+        "tags": [
+          "Person"
+        ],
+        "summary": "Create projects",
+        "description": "Create an owned project or return the existing project with this name. Returns its id and name. The Person snapshot and conversation list include the project list.",
+        "operationId": "projectCreate",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/studio/person/projects/{id}": {
+      "put": {
+        "tags": [
+          "Person"
+        ],
+        "summary": "Update :id",
+        "description": "Rename an owned project. Duplicate names within the same account return HTTP 409 with code PERSON_PROJECT_NAME_EXISTS.",
+        "operationId": "projectRename",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Person"
+        ],
+        "summary": "Delete :id",
+        "description": "Delete an owned project. Rejects with HTTP 409 when any Bot in the project has active chat, pending background work or active collaboration. Moves the project’s Bots to unassigned (project_id=null) and permanently deletes the project’s isolated memory store.",
+        "operationId": "projectDelete",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/api/studio/person/schedules/apply": {
@@ -21948,7 +22347,7 @@
           "Person"
         ],
         "summary": "Create apply",
-        "description": "Studio user login required. Account isolation is enforced by the server. Mutations use current revisions; task and schedule operations require an idempotency key. Worker question answers are delivered through their original interactive runtime. Optional acceptance is off by default. Configure on create/adopt or configure_acceptance before the first execution. Development finishes while the goal stays open. Newly configured acceptance uses host-owned automatic progression: the host dispatches a linked acceptance task, continues the original developer after a recorded product failure, and reuses the SAME acceptance task and Agent with a fresh execution for re-verification. Existing Bot-driven cycles retain explicit verify and continue: verify uses task_id, expected_revision and idempotency_key. Invalid review evidence can be corrected in the decision or rechecked through the existing acceptance task without rerunning development. Attempt and total-time budgets survive repair rounds. The host blocks unaccepted goal completion in SQLite. Existing legacy executions retain their old receipts. Direct stages, assistant schedules and legacy next_steps do not support direct acceptance. During a Bot acceptance cycle, development follow-up queuing and queue insertion are rejected explicitly. Due worker occurrences treat unsettled acceptance as busy and use the existing skip policy. Verification tasks cannot be independently scheduled or reconfigured. Independent Agents receive readable requirement/checklist briefs and return ordinary written reports without a fixed format. A successful verification execution enters awaiting_review, keeping both goals open. Bot reads the report and records its evidence-backed per-criterion decision with action=record_acceptance on the development task, task_id, expected_revision, expected_execution_id, verification_execution_id, report and idempotency_key. The host checks current identities, deadline and actual evidence before allowing completion. Missing evidence can be corrected in the decision arguments or rechecked using verify; newly configured acceptance automatically dispatches verification, continues the same developer for recorded product defects and re-verifies the repaired result using the same linked task. Missing Bot decisions are retried at most three decision turns per verification attempt, then blocked; overall round and deadline budgets are preserved. Environment blockers, stop and interruption do not retry development. Persisted earlier cycles retain their prior callback contract. Runtime success and report keywords never complete acceptance. reviewer_session_id binds an explicitly named reviewing Bot, independently of verifier_agent_id. Its decision is returned durably to the original developer Bot without a duplicate role flow. Every decision check reconciles issues: unresolved in-scope issues normalize passed into failed and trigger repair; non-blocking labels do not waive defects. Resolved/out_of_scope requires a reason. Versioned decision receipts preserve historical validated results and fence stale return callbacks.",
+        "description": "Studio user login required. Account isolation is enforced by the server. Mutations use current revisions; task and schedule operations require an idempotency key. Worker question answers are delivered through their original interactive runtime. Optional acceptance is off by default. Configure on create/adopt or configure_acceptance before the first execution. Development finishes while the goal stays open. Newly configured acceptance uses host-owned automatic progression: the host dispatches a linked acceptance task, continues the original developer after a recorded product failure, and reuses the SAME acceptance task and Agent with a fresh execution for re-verification. Existing Bot-driven cycles retain explicit verify and continue: verify uses task_id, expected_revision and idempotency_key. Invalid review evidence can be corrected in the decision or rechecked through the existing acceptance task without rerunning development. The attempt limit and any explicitly configured total time limit carry across repair rounds. The host blocks unaccepted goal completion in SQLite. Existing legacy executions retain their old receipts. Direct stages, assistant schedules and legacy next_steps do not support direct acceptance. During a Bot acceptance cycle, development follow-up queuing and queue insertion are rejected explicitly. Due worker occurrences treat unsettled acceptance as busy and use the existing skip policy. Verification tasks cannot be independently scheduled or reconfigured. Independent Agents receive readable requirement/checklist briefs and return ordinary written reports without a fixed format. A successful verification execution enters awaiting_review, keeping both goals open. Bot reads the report and records its evidence-backed per-criterion decision with action=record_acceptance on the development task, task_id, expected_revision, expected_execution_id, verification_execution_id, report and idempotency_key. The host checks current identities, any configured deadline and actual evidence before allowing completion. Missing evidence can be corrected in the decision arguments or rechecked using verify; newly configured acceptance automatically dispatches verification, continues the same developer for recorded product defects and re-verifies the repaired result using the same linked task. Missing Bot decisions are retried at most three decision turns per verification attempt, then blocked. The round limit and any configured deadline still apply. Environment blockers, stop and interruption do not retry development. Persisted earlier cycles retain their prior callback contract. Runtime success and report keywords never complete acceptance. reviewer_session_id binds an explicitly named reviewing Bot, independently of verifier_agent_id. Its decision is returned durably to the original developer Bot without a duplicate role flow. Every decision check reconciles issues: unresolved in-scope issues normalize passed into failed and trigger repair; non-blocking labels do not waive defects. Resolved/out_of_scope requires a reason. Versioned decision receipts preserve historical validated results and fence stale return callbacks.",
         "operationId": "taskApply",
         "security": [
           {
@@ -22068,7 +22467,7 @@
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 120,
-                        "default": 30
+                        "description": "Optional total minutes from the start of development through verification, review and repairs. Omit for no overall deadline. The Bot account time limit applies separately to each run."
                       }
                     }
                   },
@@ -22283,7 +22682,7 @@
           "Person"
         ],
         "summary": "Get chat",
-        "description": "Open the selected account-owned execution conversation. Each fresh task start and scheduled occurrence has an independent session. Returns recent conversation entries, task and session metadata for standard socket resume. Corrections reuse the original conversation, preserving its messages and native session identity. It stays excluded from ordinary session lists. Read-only history is permitted to its owner; direct run, abort and other session mutations remain forbidden. Enabled tasks also return acceptance with immutable snapshot, state/reason/deadline and ordered attempts containing actual verifier session/run IDs, ordinary report text, Bot decision/actor receipt, errors and host-computed evidence path/size/SHA-256. Statuses include pending, developing, awaiting_dispatch, verification_pending, awaiting_review, repair_required, passed, failed, blocked and interrupted. No independent verification is claimed when the native run identity or evidence is missing.",
+        "description": "Open the selected account-owned execution conversation. Each fresh task start and scheduled occurrence has an independent session. Returns recent conversation entries, task and session metadata for standard socket resume. Corrections reuse the original conversation, preserving its messages and native session identity. It stays excluded from ordinary session lists. Read-only history is permitted to its owner; direct run, abort and other session mutations remain forbidden. Enabled tasks also return acceptance with immutable snapshot, state/reason/deadline and ordered attempts containing actual verifier session/run IDs, ordinary report text, Bot decision/actor receipt, errors and host-computed evidence path/size/SHA-256. The deadline is 0 before the cycle starts, -1 for no overall limit and otherwise a Unix timestamp in milliseconds. Statuses include pending, developing, awaiting_dispatch, verification_pending, awaiting_review, repair_required, passed, failed, blocked and interrupted. No independent verification is claimed when the native run identity or evidence is missing.",
         "operationId": "taskChat",
         "security": [
           {
@@ -24743,6 +25142,112 @@
                   }
                 },
                 "required": []
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/studio/sessions/batch-archive": {
+      "post": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Archive selected sessions",
+        "description": "Archive selected sessions without deleting messages or stopping runs. Applies the single-session permissions to each target. Returns one result per distinct profile and id, in request order. Retrying an archived session succeeds without another removal notification.",
+        "operationId": "batchArchive",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-session results including any rejections and write failures",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "results"
+                  ],
+                  "properties": {
+                    "results": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "profile",
+                          "status"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "profile": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "archived",
+                              "already_archived",
+                              "not_found",
+                              "forbidden",
+                              "global_agent",
+                              "failed"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or invalid targets. No sessions changed."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "sessions"
+                ],
+                "properties": {
+                  "sessions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "profile"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "profile": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -31850,7 +32355,7 @@
         ],
         "operationId": "getCodingAgentModels",
         "summary": "Discover native models for one or all Coding Agents",
-        "description": "Reads native CLI/account/config model directories on this Studio server, independently of Hermes Profiles. No chat prompts are sent. Each agent has its own discovery status; an individual failure does not fail the aggregate request. Successful results cache for 60 seconds and failures for 5 seconds. Refresh bypasses the cache while sharing in-flight requests. Builtin/configured entries do not prove account access. Raw native errors and credentials are never returned.",
+        "description": "Reads the native model directory shared by clients of this Studio server, independently of Hermes Profiles. Each agent and CLI home retains its last nonempty list across restarts without expiry. A missing list or explicit refresh triggers discovery. Empty or failed refreshes keep the saved list and report refreshStatus. Individual failures do not fail the aggregate request. A listed model does not prove account access. No chat prompts are sent. Raw native errors and credentials are never returned.",
         "security": [
           {
             "BearerAuth": []
@@ -31951,6 +32456,18 @@
                               "timeout",
                               "error"
                             ]
+                          },
+                          "refreshStatus": {
+                            "type": "string",
+                            "enum": [
+                              "empty",
+                              "not_installed",
+                              "auth_required",
+                              "unsupported",
+                              "timeout",
+                              "error"
+                            ],
+                            "description": "Reason a refresh kept the previous directory. Absent on normal reads and successful refreshes."
                           },
                           "source": {
                             "type": "string",
